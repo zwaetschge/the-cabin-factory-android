@@ -274,42 +274,131 @@ static void mkdirs(const char *path)
     mkdir(buf, 0777);
 }
 
-/* UE5 cleans up Saved/Config/Windows/Engine.ini after startup config flush, so refresh it on
- * every launch to keep TAA (r.AntiAliasingMethod=2, pinned ReadOnly in RAM by modules.c) and
- * static MetaHuman Groom hair (r.HairStrands.Simulation=0) active.
- * Seed Lumen-enabled defaults (sg.GlobalIlluminationQuality=3) in GameUserSettings.ini on first
- * launch, and migrate v0.1.0 configs once so upgrading players get proper Lumen indirect lighting. */
-static void migrate_gus_lumen(const char *gus_path, const char *userdir)
+/* Refresh Engine.ini on every launch (UE5 deletes it after startup flush) to keep TAA
+ * (r.AntiAliasingMethod=2), static MetaHuman Groom hair (r.HairStrands.Simulation=0), and
+ * mobile-friendly startup renderer settings (disable VSMs, MeshSDF Lumen traces, HairStrands
+ * voxelization/4x MSAA, motion blur/DoF/lens flare) active.
+ * Also seed Scalability.ini + balanced 60 fps Lumen High defaults in GameUserSettings.ini,
+ * with a one-time upgrade migration (.cfg_perf_v2) for earlier v0.1.0-0.1.2 installs. */
+static void write_scalability_ini(const char *dir)
+{
+    char p[1500];
+    snprintf(p, sizeof p, "%s/Scalability.ini", dir);
+    FILE *sf = fopen(p, "w");
+    if (!sf) return;
+    fputs(
+        "[GlobalIlluminationQuality@2]\n"
+        "r.Lumen.DiffuseIndirect.Allow=1\n"
+        "r.Lumen.TraceMeshSDFs=0\n"
+        "r.Lumen.ScreenProbeGather.DownsampleFactor=32\n"
+        "r.Lumen.ScreenProbeGather.TracingOctahedronResolution=4\n"
+        "r.Lumen.ScreenProbeGather.ScreenTraces=1\n"
+        "r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.FullResDepth=0\n"
+        "r.Lumen.ScreenProbeGather.ShortRangeAO=0\n"
+        "r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution=16\n"
+        "r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget=100\n"
+        "r.Lumen.ScreenProbeGather.SpatialFilterNumPasses=1\n"
+        "r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated=16\n"
+        "r.Lumen.ScreenProbeGather.ImportanceSample=0\n"
+        "r.LumenScene.Radiosity.ProbeSpacing=8\n"
+        "r.LumenScene.Radiosity.HemisphereProbeResolution=2\n"
+        "r.LumenScene.Radiosity.SpatialFilterProbes.KernelSize=0\n"
+        "r.LumenScene.DirectLighting.UpdateFactor=64\n"
+        "r.LumenScene.Radiosity.UpdateFactor=64\n"
+        "r.LumenScene.SurfaceCache.CardCaptureRefreshFraction=0.05\n"
+        "r.LumenScene.Lighting.MaxLightsPerTile=4\n"
+        "r.Lumen.DiffuseIndirect.AsyncCompute=0\n"
+        "\n"
+        "[ReflectionQuality@2]\n"
+        "r.Lumen.Reflections.Allow=1\n"
+        "r.Lumen.Reflections.DownsampleFactor=4\n"
+        "r.Lumen.Reflections.MaxRoughnessToTrace=0.50\n"
+        "r.Lumen.Reflections.MaxRoughnessToTraceForFoliage=0.0\n"
+        "r.Lumen.Reflections.ScreenTraces=1\n"
+        "r.Lumen.Reflections.Temporal=1\n"
+        "r.Lumen.Reflections.AsyncCompute=0\n"
+        "r.Lumen.TranslucencyReflections.FrontLayer.Allow=0\n"
+        "\n"
+        "[ShadowQuality@1]\n"
+        "r.Shadow.Virtual.MaxPhysicalPages=512\n"
+        "r.Shadow.Virtual.ResolutionLodBiasLocal=2.0\n"
+        "r.Shadow.Virtual.ResolutionLodBiasDirectional=2.0\n"
+        "r.Shadow.Virtual.SMRT.RayCountLocal=1\n"
+        "r.Shadow.Virtual.SMRT.SamplesPerRayLocal=1\n"
+        "r.Shadow.Virtual.SMRT.RayCountDirectional=1\n"
+        "r.Shadow.Virtual.SMRT.SamplesPerRayDirectional=1\n"
+        "r.Shadow.MaxResolution=1024\n"
+        "r.Shadow.MaxCSMResolution=1024\n"
+        "r.Shadow.CSM.MaxCascades=2\n"
+        "r.Shadow.DistanceScale=0.7\n"
+        "r.Shadow.RadiusThreshold=0.05\n"
+        "r.ContactShadows=0\n"
+        "r.CapsuleShadows=0\n"
+        "\n"
+        "[PostProcessQuality@1]\n"
+        "r.MotionBlurQuality=0\n"
+        "r.AmbientOcclusionLevels=0\n"
+        "r.DepthOfFieldQuality=0\n"
+        "r.LensFlareQuality=0\n"
+        "r.BloomQuality=2\n"
+        "r.SceneColorFringeQuality=0\n"
+        "r.Tonemapper.GrainQuantization=0\n"
+        "r.FastBlurThreshold=2\n"
+        "r.SSR.Quality=0\n"
+        "\n"
+        "[EffectsQuality@1]\n"
+        "r.VolumetricFog.GridPixelSize=16\n"
+        "r.VolumetricFog.GridSizeZ=32\n"
+        "r.VolumetricFog.TemporalReprojection=0\n"
+        "r.RefractionQuality=0\n"
+        "r.TranslucencyLightingVolumeDim=32\n"
+        "\n"
+        "[ShadingQuality@1]\n"
+        "r.HairStrands.Visibility.MSAA.SamplePerPixel=1\n"
+        "r.HairStrands.SkyLighting.SampleCount=2\n"
+        "r.HairStrands.DeepShadow.SuperSampling=0\n"
+        "r.HairStrands.Voxelization=0\n"
+        "r.MaxAnisotropy=4\n"
+        "r.Nanite.MaxPixelsPerEdge=2\n", sf);
+    fclose(sf);
+}
+
+static void write_default_gus(const char *gus_path, int sw, int sh)
+{
+    FILE *gf = fopen(gus_path, "w");
+    if (!gf) return;
+    fprintf(gf,
+        "[ScalabilityGroups]\r\n"
+        "sg.ResolutionQuality=67\r\n"
+        "sg.ViewDistanceQuality=2\r\n"
+        "sg.AntiAliasingQuality=2\r\n"
+        "sg.ShadowQuality=1\r\n"
+        "sg.GlobalIlluminationQuality=2\r\n"
+        "sg.ReflectionQuality=2\r\n"
+        "sg.PostProcessQuality=1\r\n"
+        "sg.TextureQuality=2\r\n"
+        "sg.EffectsQuality=1\r\n"
+        "sg.FoliageQuality=1\r\n"
+        "sg.ShadingQuality=1\r\n\r\n"
+        "[/Script/Engine.GameUserSettings]\r\n"
+        "bUseVSync=False\r\n"
+        "ResolutionSizeX=%d\r\n"
+        "ResolutionSizeY=%d\r\n"
+        "LastUserConfirmedResolutionSizeX=%d\r\n"
+        "LastUserConfirmedResolutionSizeY=%d\r\n"
+        "FullscreenMode=2\r\n"
+        "FrameRateLimit=60.000000\r\n",
+        sw, sh, sw, sh);
+    fclose(gf);
+}
+
+static void migrate_gus_perf(const char *gus_path, const char *dir, const char *userdir, int sw, int sh)
 {
     char marker[1500];
-    snprintf(marker, sizeof marker, "%s/.cfg_lumen_v1", userdir);
+    snprintf(marker, sizeof marker, "%s/.cfg_perf_v3", userdir);
     if (access(marker, F_OK) == 0) return;
-    FILE *in = fopen(gus_path, "rb");
-    if (in) {
-        fseek(in, 0, SEEK_END);
-        long sz = ftell(in);
-        fseek(in, 0, SEEK_SET);
-        if (sz > 0 && sz < 65536) {
-            char *buf = malloc((size_t)sz + 1);
-            if (buf) {
-                size_t n = fread(buf, 1, (size_t)sz, in);
-                buf[n] = '\0';
-                fclose(in);
-                in = NULL;
-                int changed = 0;
-                char *p = strstr(buf, "sg.GlobalIlluminationQuality=");
-                if (p && (p[29] == '0' || p[29] == '1' || p[29] == '2')) { p[29] = '3'; changed = 1; }
-                p = strstr(buf, "sg.ReflectionQuality=");
-                if (p && (p[21] == '0' || p[21] == '1')) { p[21] = '2'; changed = 1; }
-                if (changed) {
-                    FILE *out = fopen(gus_path, "wb");
-                    if (out) { fwrite(buf, 1, n, out); fclose(out); }
-                }
-                free(buf);
-            }
-        }
-        if (in) fclose(in);
-    }
+    write_scalability_ini(dir);
+    write_default_gus(gus_path, sw, sh);
     FILE *mf = fopen(marker, "w");
     if (mf) { fputs("1\n", mf); fclose(mf); }
 }
@@ -325,50 +414,37 @@ static void seed_ue5_config(const char *userdir, int sw, int sh)
     int hair_sim = 0;
     const char *hs_env = getenv("W64_HAIR_SIM");
     if (hs_env && *hs_env) hair_sim = atoi(hs_env);
-    if ((aa >= 0 && aa <= 3) || hair_sim == 0) {
-        snprintf(p, sizeof p, "%s/Engine.ini", dir);
-        FILE *ef = fopen(p, "w");
-        if (ef) {
-            fprintf(ef, "[/Script/Engine.RendererSettings]\n");
-            if (aa >= 0 && aa <= 3) fprintf(ef, "r.AntiAliasingMethod=%d\n", aa);
-            if (hair_sim == 0) fprintf(ef, "r.HairStrands.Simulation=0\n");
-            fclose(ef);
-        }
+    snprintf(p, sizeof p, "%s/Engine.ini", dir);
+    FILE *ef = fopen(p, "w");
+    if (ef) {
+        fprintf(ef, "[/Script/Engine.RendererSettings]\n");
+        if (aa >= 0 && aa <= 3) fprintf(ef, "r.AntiAliasingMethod=%d\n", aa);
+        if (hair_sim == 0) fprintf(ef, "r.HairStrands.Simulation=0\n");
+        fputs(
+            "r.Lumen.TraceMeshSDFs=0\n"
+            "r.Lumen.DiffuseIndirect.AsyncCompute=0\n"
+            "r.Lumen.Reflections.AsyncCompute=0\n"
+            "r.HairStrands.Visibility.MSAA.SamplePerPixel=1\n"
+            "r.HairStrands.Voxelization=0\n"
+            "r.MotionBlurQuality=0\n"
+            "r.DepthOfFieldQuality=0\n"
+            "r.LensFlareQuality=0\n"
+            "r.SceneColorFringeQuality=0\n"
+            "r.AmbientOcclusionLevels=0\n"
+            "r.Nanite.MaxPixelsPerEdge=2\n", ef);
+        fclose(ef);
     }
+    snprintf(p, sizeof p, "%s/Scalability.ini", dir);
+    if (access(p, F_OK) != 0) write_scalability_ini(dir);
     snprintf(p, sizeof p, "%s/GameUserSettings.ini", dir);
     if (access(p, F_OK) != 0) {
-        FILE *gf = fopen(p, "w");
-        if (gf) {
-            fprintf(gf,
-                "[ScalabilityGroups]\r\n"
-                "sg.ResolutionQuality=100\r\n"
-                "sg.ViewDistanceQuality=2\r\n"
-                "sg.AntiAliasingQuality=2\r\n"
-                "sg.ShadowQuality=2\r\n"
-                "sg.GlobalIlluminationQuality=3\r\n"
-                "sg.ReflectionQuality=2\r\n"
-                "sg.PostProcessQuality=2\r\n"
-                "sg.TextureQuality=2\r\n"
-                "sg.EffectsQuality=2\r\n"
-                "sg.FoliageQuality=2\r\n"
-                "sg.ShadingQuality=2\r\n\r\n"
-                "[/Script/Engine.GameUserSettings]\r\n"
-                "bUseVSync=False\r\n"
-                "ResolutionSizeX=%d\r\n"
-                "ResolutionSizeY=%d\r\n"
-                "LastUserConfirmedResolutionSizeX=%d\r\n"
-                "LastUserConfirmedResolutionSizeY=%d\r\n"
-                "FullscreenMode=2\r\n"
-                "FrameRateLimit=60.000000\r\n",
-                sw, sh, sw, sh);
-            fclose(gf);
-        }
+        write_default_gus(p, sw, sh);
         char marker[1500];
-        snprintf(marker, sizeof marker, "%s/.cfg_lumen_v1", userdir);
+        snprintf(marker, sizeof marker, "%s/.cfg_perf_v3", userdir);
         FILE *mf = fopen(marker, "w");
         if (mf) { fputs("1\n", mf); fclose(mf); }
     } else {
-        migrate_gus_lumen(p, userdir);
+        migrate_gus_perf(p, dir, userdir, sw, sh);
     }
 }
 
@@ -384,9 +460,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
         FILE *cf = fopen(confp, "w");
         if (cf) {
-            /* Keep strict UAV/compute barriers (d3d11.relaxedBarriers = False): relaxedBarriers
-             * breaks UE5 Lumen Screen Probe Gather indirect bounce lighting on Adreno 830. */
-            fputs("d3d11.disableMsaa = True\nd3d11.relaxedBarriers = False\n", cf);
+            fputs(
+                "d3d11.disableMsaa = True\n"
+                "d3d11.relaxedBarriers = True\n"
+                "d3d11.constantBufferRangeCheck = False\n", cf);
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
         }

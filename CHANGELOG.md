@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.3 (2026-12-06) — GPU, Lumen & Thermal Performance Optimization
+
+- **Mobile-Tuned Lumen High Profile (`android/native/android_main.c`):**
+  - Switched default scalability from **Lumen Ultra (`3`)** at `100 %` scale to **Lumen High (`2`)** + **Lumen High Reflections (`2`)** at **`67 %` TAA-upscaled internal resolution** (with High textures/view distance/TAA and Medium shadows/effects/post-process), plus automatic one-time migration (`.cfg_perf_v3`) for existing installs.
+  - Added tuned `Saved/Config/Windows/Scalability.ini` and `Engine.ini` overrides for Adreno mobile GPUs:
+    - Lumen GI: Global-SDF-only tracing (`r.Lumen.TraceMeshSDFs=0`), 4× sparser Screen Probe Gather (`DownsampleFactor=32`, `TracingOctahedronResolution=4`, `SpatialFilterNumPasses=1`, `ShortRangeAO=0`), reduced Surface Cache radiosity & update overhead (`ProbeSpacing=8`, `HemisphereProbeResolution=2`, `DirectLighting/Radiosity.UpdateFactor=64`) while preserving `ScreenTraces=1` for full ceiling/interior bounce light.
+    - Lumen Reflections: quarter-res temporally accumulated traces (`DownsampleFactor=4`, `MaxRoughnessToTrace=0.50`, `FrontLayer.Allow=0`).
+    - Virtual Shadow Maps kept GPU-driven (avoiding `RenderThread` CPU stalls) with 1-ray SMRT (`SMRT.RayCount*=1`, `ResolutionLodBias*=2.0`, `MaxPhysicalPages=512`), plus disabled motion blur/DoF/lens flare/chromatic aberration/redundant SSAO, 1× HairStrands visibility MSAA (`SamplePerPixel=1`, `Voxelization=0`), and `r.Nanite.MaxPixelsPerEdge=2`.
+- **DXVK Pipeline Efficiency (`android/native/android_main.c`):**
+  - Re-enabled `d3d11.relaxedBarriers = True` (verified artifact-free with Lumen) and added `d3d11.constantBufferRangeCheck = False`.
+- **Zero JIT Cache Recompilation:** No PE/JIT changes — upgrading players reuse their existing ARM64 JIT disk cache immediately.
+- **Device Verification (Odin 3 · Snapdragon 8 Elite / Adreno 830):**
+  - GPU utilization dropped from **99 % (thermal-throttled)** to **67–72 %** on the factory floor / **81–82 %** in the double-rendered elevator mirror.
+  - **56–60 FPS** on factory floor & Cabin 1, **49–50 FPS** in elevator mirror, **60 FPS** in title menu, exact **48.0 kHz** audio (`q = 3328..4096`, `qlow = 0`, `underruns = 0`).
+
 ## 0.1.2 (2026-12-06) — True Zero-Chop AAudio MMAP & Adaptive Audio Queue
 
 - **Root-Cause Fix for Choppy Audio (`android/native/android_main.c`, `runtime/src/xaudio2.c`):**
