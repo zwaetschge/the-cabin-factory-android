@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.1 (2026-12-06) — Audio, Lumen Lighting & Groom Hair Fixes
+
+- **Zero-Stutter XAudio2.9 Streaming Mixer (`runtime/src/xaudio2.c`):**
+  - Rewrote the software audio mixer to eliminate periodic stutter/glitches during UE 5.4 voice streaming and shader/JIT spikes:
+    - Expanded per-voice buffer queue (`XA_MAX_BUFS` `16 → 64`), raised mixer thread priority (`setpriority(-10)`), and switched to a `CLOCK_MONOTONIC` condvar woken immediately on `SubmitSourceBuffer`/`Start`.
+    - Matched the mix quantum (`256` frames = `5.33 ms`, exact divisor of UE 5.4's `1024`-frame buffers) with a 75 ms SDL3 target queue (`3584` frames) and eliminated zero-padding block injection when waiting on callbacks.
+    - Fixed a 1-sample zero gap at every buffer boundary and switched to immediate buffer retirement + SDL3 push before firing `IXAudio2VoiceCallback::OnBufferEnd`.
+    - Verified on Odin 3: continuous 48 kHz streaming with **`0` underruns and `0` waits** across gameplay.
+- **Lumen Global Illumination & Reflections (`android/native/android_main.c`):**
+  - Disabled `d3d11.relaxedBarriers` (`d3d11.relaxedBarriers = False`) in `dxvk.conf`: strict UAV/compute barriers prevent missing indirect bounce lighting in UE 5.4 Lumen Screen Probe Gather on Adreno 830.
+  - Upgraded default `GameUserSettings.ini` scalability to **`sg.GlobalIlluminationQuality=3` (Lumen Ultra)** and **`sg.ReflectionQuality=2` (Lumen High)**, plus a one-time automatic upgrade migration (`.cfg_lumen_v1`) for existing v0.1.0 installs.
+- **MetaHuman Groom Hair Fix (`runtime/src/modules.c`, `android/native/android_main.c`):**
+  - Generalized the clean-room version-agnostic UTF-16LE CVar RAM scan to pin `r.HairStrands.Simulation=0` (`ECVF_ReadOnly`, alongside `r.AntiAliasingMethod=2`), plus `Engine.ini` seeding.
+  - Fixes the Adreno 830 / DXVK compute explosion of Niagara GPU HairStrands XPBD simulation (which previously turned Glenda's hair in the elevator mirror into a wild frizz cloud) while preserving full UE 5.4 Groom hair rendering and CPU Chaos cloth physics. Override with `W64_HAIR_SIM=1` if desired.
+- **Device Verification (Odin 3 · Snapdragon 8 Elite / Adreno 830):**
+  - Clean MetaHuman Groom hair, full Lumen GI/reflections (elevator mirror, factory floor, cabin porch & interior), **38–40 FPS** in elevator / **46–60 FPS** in factory & Cabin 1 at 1280×720, and **0 audio underruns / 0 waits**.
+
 ## 0.1.0 (2026-12-06) — Clean-Room On-Device Cranelift Lazy JIT
 
 - **Initial Android `arm64-v8a` release** for *The Cabin Factory* (Unreal Engine 5.4, Win64, Direct3D 11 `PCD3D_SM5`).

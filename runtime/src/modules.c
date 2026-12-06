@@ -148,67 +148,78 @@ static int map_module(w64_module_t *m, const char *gamedir)
             }
         }
     }
-    /* Android/Adreno: UE5 TSR's TSRRejectShadingCS (LocalSize 1024 + 75..207 OpControlBarriers)
-     * stalls Qualcomm Adreno 830 for 475..1185 ms/frame. Version-agnostically locate UE5's
-     * IConsoleManager::RegisterConsoleVariable(L"r.AntiAliasingMethod", 4, ..., 0x20) in RAM
-     * and pin the default to TAA (2) + ECVF_ReadOnly (0x04) so Blueprint/Scalability cannot
-     * re-enable TSR. Original disk files are never modified; set W64_AA_METHOD=4 to keep TSR. */
-    {
-        int aa_target = -1;
+    /* Android/Adreno UE5 CVar defaults (version-agnostic RAM scan, original disk files untouched):
+     * 1) r.AntiAliasingMethod: 4 (TSR) -> 2 (TAA) + ECVF_ReadOnly (bypasses Adreno TSR compute stall).
+     * 2) r.HairStrands.Simulation: 1 -> 0 + ECVF_ReadOnly (fixes MetaHuman Groom Niagara GPU hair
+     *    physics explosion on DXVK/Adreno while preserving full HairStrands rendering & binding). */
+    if (!((u16(base + pe + 22) & 0x2000) != 0)) {
+        struct { const char *name; uint8_t orig_val, new_val, orig_flags; const char *why; int active; } cvars[2] = {
+            { "r.AntiAliasingMethod",     4, 2, 0x20, "bypass Adreno TSR stall", 0 },
+            { "r.HairStrands.Simulation", 1, 0, 0x60, "fix Adreno/DXVK Groom hair sim explosion", 0 },
+        };
         const char *aa_env = getenv("W64_AA_METHOD");
-        if (aa_env && *aa_env) aa_target = atoi(aa_env);
+        if (aa_env && *aa_env) {
+            int t = atoi(aa_env);
+            if (t >= 0 && t <= 3) { cvars[0].new_val = (uint8_t)t; cvars[0].active = 1; }
+        }
 #ifdef __ANDROID__
-        else aa_target = 2; /* AAM_TemporalAA */
+        else { cvars[0].active = 1; }
 #endif
-        if (aa_target >= 0 && aa_target <= 3 && !((u16(base + pe + 22) & 0x2000) != 0)) {
-            static const uint8_t needle[42] = {
-                'r',0,'.',0,'A',0,'n',0,'t',0,'i',0,'A',0,'l',0,'i',0,'a',0,
-                's',0,'i',0,'n',0,'g',0,'M',0,'e',0,'t',0,'h',0,'o',0,'d',0,0,0
-            };
-            uint8_t *im = (uint8_t *)(uintptr_t)base;
+        const char *hs_env = getenv("W64_HAIR_SIM");
+        if (hs_env && *hs_env) {
+            if (atoi(hs_env) == 0) cvars[1].active = 1;
+        }
+#ifdef __ANDROID__
+        else { cvars[1].active = 1; }
+#endif
+        uint8_t *im = (uint8_t *)(uintptr_t)base;
+        uint64_t sh_base = optva + optsz;
+        for (int ci = 0; ci < 2; ci++) {
+            if (!cvars[ci].active) continue;
+            size_t slen = strlen(cvars[ci].name);
+            if (slen == 0 || slen > 60) continue;
+            uint8_t needle[128];
+            for (size_t k = 0; k <= slen; k++) { needle[k * 2] = (uint8_t)cvars[ci].name[k]; needle[k * 2 + 1] = 0; }
+            size_t nlen = (slen + 1) * 2;
             uint32_t str_rva = 0;
-            for (uint32_t i = 0; i + sizeof(needle) <= soi; i += 2) {
-                if (im[i] == 'r' && im[i + 1] == 0 && memcmp(im + i, needle, sizeof(needle)) == 0) {
+            for (uint32_t i = 0; i + nlen <= soi; i += 2) {
+                if (im[i] == needle[0] && im[i + 1] == 0 && memcmp(im + i, needle, nlen) == 0) {
                     str_rva = i;
                     break;
                 }
             }
-            if (str_rva) {
-                uint64_t sh_base = optva + optsz;
-                /* Scan executable sections for: 48 8d 15 <disp32->str_rva> 41 b8 04 00 00 00 ... c7 44 24 20 20 00 00 00 */
-                for (uint32_t s = 0; s < nsec; s++) {
-                    uint64_t sh = sh_base + (uint64_t)s * 40;
-                    uint32_t ch = u32(sh + 36);
-                    if (!(ch & 0x20000000u)) continue; /* IMAGE_SCN_MEM_EXECUTE */
-                    uint32_t sva = u32(sh + 12), svsz = u32(sh + 8);
-                    if (sva + svsz > soi) svsz = soi - sva;
-                    for (uint32_t off = 7; off + 22 <= svsz; off++) {
-                        uint8_t *p = im + sva + off;
-                        if (p[0] == 0x41 && p[1] == 0xb8 && p[2] == 0x04 && p[3] == 0x00 && p[4] == 0x00 && p[5] == 0x00
-                         && p[-7] == 0x48 && p[-6] == 0x8d && p[-5] == 0x15) {
-                            int32_t disp;
-                            memcpy(&disp, p - 4, 4);
-                            if ((uint32_t)(sva + off + disp) == str_rva) {
-                                p[2] = (uint8_t)aa_target;
-                                /* Also set ECVF_ReadOnly (0x04) on flags dword [rsp+0x20] if present */
-                                int ro = 0;
-                                for (int k = 6; k <= 16; k++) {
-                                    if (p[k] == 0xc7 && p[k+1] == 0x44 && p[k+2] == 0x24 && p[k+3] == 0x20
-                                     && p[k+4] == 0x20 && p[k+5] == 0x00 && p[k+6] == 0x00 && p[k+7] == 0x00) {
-                                        p[k+4] = 0x24; /* ECVF_RenderThreadSafe | ECVF_ReadOnly */
-                                        ro = 1;
-                                        break;
-                                    }
+            if (!str_rva) continue;
+            for (uint32_t s = 0; s < nsec; s++) {
+                uint64_t sh = sh_base + (uint64_t)s * 40;
+                if (!(u32(sh + 36) & 0x20000000u)) continue; /* IMAGE_SCN_MEM_EXECUTE */
+                uint32_t sva = u32(sh + 12), svsz = u32(sh + 8);
+                if (sva + svsz > soi) svsz = soi - sva;
+                for (uint32_t off = 7; off + 22 <= svsz; off++) {
+                    uint8_t *p = im + sva + off;
+                    if (p[0] == 0x41 && p[1] == 0xb8 && p[2] == cvars[ci].orig_val && p[3] == 0 && p[4] == 0 && p[5] == 0
+                     && p[-7] == 0x48 && p[-6] == 0x8d && p[-5] == 0x15) {
+                        int32_t disp;
+                        memcpy(&disp, p - 4, 4);
+                        if ((uint32_t)(sva + off + disp) == str_rva) {
+                            p[2] = cvars[ci].new_val;
+                            int ro = 0;
+                            for (int k = 6; k <= 16; k++) {
+                                if (p[k] == 0xc7 && p[k+1] == 0x44 && p[k+2] == 0x24 && p[k+3] == 0x20
+                                 && p[k+4] == cvars[ci].orig_flags && p[k+5] == 0 && p[k+6] == 0 && p[k+7] == 0) {
+                                    p[k+4] = (uint8_t)(cvars[ci].orig_flags | 0x04); /* + ECVF_ReadOnly */
+                                    ro = 1;
+                                    break;
                                 }
-                                w64_log("[mod] %s: pinned r.AntiAliasingMethod=%d%s at rva=%#x (bypass Adreno TSR stall)",
-                                        m->spec->name, aa_target, ro ? " (ReadOnly)" : "", sva + off - 7);
-                                goto aa_done;
                             }
+                            w64_log("[mod] %s: pinned %s=%u%s at rva=%#x (%s)",
+                                    m->spec->name, cvars[ci].name, (unsigned)cvars[ci].new_val,
+                                    ro ? " (ReadOnly)" : "", sva + off - 7, cvars[ci].why);
+                            goto cvar_next;
                         }
                     }
                 }
             }
-            aa_done:;
+            cvar_next:;
         }
     }
     m->is_dll = (u16(base + pe + 22) & 0x2000) != 0;

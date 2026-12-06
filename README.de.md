@@ -17,8 +17,8 @@ Ein unabhängiger Clean-Room-**On-Device-Cranelift-Lazy-JIT-Port** (x86-64 → A
 - **Clean-Room On-Device Cranelift Lazy JIT (`jit/`):** Dekodiert und kompiliert x86-64-`.pdata`-Funktionen bei Bedarf direkt auf dem Gerät zu nativem ARM64-Maschinencode (`0` geliftete Symbole in `libmain.so`).
 - **Persistenter ASLR-sicherer Disk-Cache:** Kompilierte Funktionen werden in `Android/data/ch.plum.cabinfactory/files/user/jit_cache/` (`cfjit-v1-aarch64-<sha16>.bin`) anhand des `.text`-Section-Hashes zwischengespeichert (~4–6 s Warmstart). Im Launcher steht eine Schaltfläche **JIT-Cache leeren** bereit.
 - **Versionsagnostisch (Steam & DRM-frei):** Funktioniert sowohl mit der Steam-Version (transparentes SteamStub-3.1-OEP-Restore rein im Arbeitsspeicher ohne Änderung der Originaldateien) als auch mit DRM-freien PC-Kopien.
-- **Direct3D 11 → Vulkan (60 FPS auf Adreno):** Nutzt die vorgekochten `PCD3D_SM5`-Shader der Unreal Engine 5.4 über DXVK Native 1.9.2b (`-d3d11 -nosplash`), inkl. Fence-basiertem `DxvkGpuEvent`, opakem Swapchain-Alpha (`o_color.a = 1.0f`) und automatischem TAA (`r.AntiAliasingMethod=2`) zur Umgehung des 475–1185-ms-TSR-Barrier-Stalls auf Qualcomm Adreno.
-- **Natives Audio:** XAudio2.9-Software-Stereo-Mixer mit `WAVEFORMATEXTENSIBLE`-Float-Unterstützung und `IXAudio2VoiceCallback::OnBufferEnd`-Streaming über SDL3/AAudio.
+- **Direct3D 11 → Vulkan (Lumen GI & TAA auf Adreno):** Nutzt die vorgekochten `PCD3D_SM5`-Shader der Unreal Engine 5.4 über DXVK Native 1.9.2b (`-d3d11 -nosplash`), inkl. Fence-basiertem `DxvkGpuEvent`, strikten UAV/Compute-Barrieren (`d3d11.relaxedBarriers = False`) für korrekte Lumen-Global-Illumination & -Reflexionen, opakem Swapchain-Alpha (`o_color.a = 1.0f`), automatischem TAA (`r.AntiAliasingMethod=2`) gegen den Adreno-TSR-Stall sowie statischen MetaHuman-Groom-Haaren (`r.HairStrands.Simulation=0`) gegen die GPU-HairStrands-Explosion.
+- **Ruckelfreies natives Audio:** Jitter-armer XAudio2.9-Software-Stereo-Mixer (256-Frame-Quantum, Condvar-Wakeup, 64-Buffer-Queue, `WAVEFORMATEXTENSIBLE`-Float-Unterstützung, `IXAudio2VoiceCallback::OnBufferEnd`-Streaming) über SDL3/AAudio (`0` Underruns).
 - **Steuerung:** Native XInput-Gamepad-Unterstützung, automatisch ausblendendes Touch-Overlay (`PadView`), Kamera-Steuerung per Wischgeste, Tippen für Menüs sowie USB-/Bluetooth-Tastatur.
 - **Zweisprachiger Launcher (DE/EN):** Folgt automatisch der Android-Systemsprache (Deutsch `values-de`, Englisch Standard).
 
@@ -26,17 +26,17 @@ Ein unabhängiger Clean-Room-**On-Device-Cranelift-Lazy-JIT-Port** (x86-64 → A
 
 ## Screenshots & verifizierte Performance (Odin 3 · Snapdragon 8 Elite / Adreno 830)
 
-| Titelbildschirm | 3D-Gameplay (60 FPS TAA) |
+| Titelbildschirm | Aufzug-Spiegel (Lumen GI + Groom-Haare) |
 |---|---|
-| ![Titelbildschirm](docs/screen_title.png) | ![3D-Gameplay](docs/screen_elevator.png) |
+| ![Titelbildschirm](docs/screen_title.png) | ![Aufzug-Spiegel](docs/screen_elevator.png) |
 
-| First-Person-Kamera | Zweisprachiger Launcher (DE/EN) |
+| Cabin 1 & Fabrikhalle (Lumen GI) | Zweisprachiger Launcher (DE/EN) |
 |---|---|
-| ![Kamera-Steuerung](docs/screen_factory.png) | ![Launcher](docs/screen_launcher.png) |
+| ![Cabin 1](docs/screen_factory.png) | ![Launcher](docs/screen_launcher.png) |
 
-- **Framerate & Frametimes (1280×720, UE 5.4 Mittel/Hoch, TAA):** **60,0 FPS stabil** (`p50 = 16,6 ms`, `p95 = 18,3–18,6 ms`, `p99 = 18,8–19,7 ms`, `max = 19,0–19,9 ms`, `150/150` Frames `< 20 ms`).
-- **Warmstart (Cache warm):** ca. 4–6 Sekunden vom Tippen auf *Spielen* bis zum Titelbildschirm (`149 MB` ARM64-JIT-Cache + `4,7 MB` Vulkan-Pipeline-Cache).
-- **Audio & Lifecycle:** XAudio2.9-48-kHz-Stereo-Audio aktiv (`Peak 0,59–0,98`), ca. 1,06 GB PSS / 1,20 GB RSS, sauberer Hintergrund-/Resume-Wechsel (`HOME` → Neustart zurück auf 60 FPS).
+- **Framerate (1280×720, UE 5.4 Lumen Ultra GI + Lumen High Reflexionen, TAA):** **38–40 FPS** in der Aufzug-Spiegel-Szene, **46–60 FPS** in der Fabrikhalle und in Cabin 1 (oder **60,0 FPS stabil** bei Global Illumination Mittel/Aus).
+- **Warmstart (Cache warm):** ca. 4–6 Sekunden vom Tippen auf *Spielen* bis zum Titelbildschirm (`156 MB` ARM64-JIT-Cache + `3,6 MB` Vulkan-Pipeline-Cache).
+- **Audio & Lifecycle:** XAudio2.9-48-kHz-Stereo-Audio aktiv (`Peak 0,42–1,00`, **`0` Underruns / `0` Waits**), ca. 1,06 GB PSS / 1,20 GB RSS, sauberer Hintergrund-/Resume-Wechsel.
 
 ---
 
@@ -52,7 +52,7 @@ Ein unabhängiger Clean-Room-**On-Device-Cranelift-Lazy-JIT-Port** (x86-64 → A
 
 ## Installation
 
-1. `TheCabinFactory-Android-Lazy-0.1.0.apk` aus den [Releases](../../releases) herunterladen und installieren.
+1. `TheCabinFactory-Android-Lazy-0.1.1.apk` aus den [Releases](../../releases) herunterladen und installieren.
 2. **The Cabin Factory** öffnen und die eigene PC-Kopie auf einem von drei Wegen importieren:
    - **Ordner wählen:** PC-Spielordner direkt per Android-Ordnerauswahl importieren.
    - **Datenpaket (ZIP) wählen:** Ein ZIP-/ZIP64-Archiv des Spielordners öffnen (oder in `Android/obb/ch.plum.cabinfactory/` ablegen für automatisches Entpacken).
@@ -69,7 +69,7 @@ Für den Clean-Room-Lazy-JIT-Build werden keinerlei Spieldateien benötigt:
 ./build.sh --lazy
 ```
 
-Die signierte APK landet unter `out/TheCabinFactory-Android-Lazy-0.1.0.apk` (benötigt Docker).
+Die signierte APK landet unter `out/TheCabinFactory-Android-Lazy-0.1.1.apk` (benötigt Docker).
 
 ---
 

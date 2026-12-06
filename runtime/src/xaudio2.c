@@ -6,6 +6,8 @@
 #include "w64.h"
 #include <math.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Platform audio sink (defined in android_main.c; weak no-op in wasapi.c) */
@@ -15,7 +17,7 @@ extern int  w64_audio_sink_queued(void);
 
 #define XA_RATE 48000
 #define XA_MAX_VOICES 128
-#define XA_MAX_BUFS 16
+#define XA_MAX_BUFS 64
 
 typedef struct {
     const uint8_t *data;
@@ -49,9 +51,45 @@ typedef struct {
 } xa2_t;
 
 static pthread_mutex_t g_xamu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_xacv;
+static int g_xacv_ready;
 static xavoice_t g_voices[XA_MAX_VOICES];
 static xa2_t g_xa2;
 static int g_mixer_started;
+
+static void xa_cv_init(void)
+{
+    if (g_xacv_ready) return;
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_xacv, &attr);
+    pthread_condattr_destroy(&attr);
+    g_xacv_ready = 1;
+}
+
+static void xa_cv_signal_locked(void)
+{
+    if (g_xacv_ready) pthread_cond_signal(&g_xacv);
+}
+
+static void xa_cv_wait_ms_locked(int ms)
+{
+    if (!g_xacv_ready) {
+        pthread_mutex_unlock(&g_xamu);
+        usleep((useconds_t)ms * 1000u);
+        pthread_mutex_lock(&g_xamu);
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += (long)ms * 1000000L;
+    while (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&g_xacv, &g_xamu, &ts);
+}
 static uint64_t g_vt_xa2[20];
 static uint64_t g_vt_master[24];
 static uint64_t g_vt_submix[24];
@@ -81,67 +119,180 @@ static float read_sample(const xavoice_t *v, const xabuf_t *b, uint32_t frame, i
     return 0.0f;
 }
 
+static uint32_t voice_avail_out_frames(const xavoice_t *v)
+{
+    int bps = (v->bits_per_sample / 8) * (v->channels > 0 ? v->channels : 1);
+    if (bps <= 0 || v->qn <= 0) return 0;
+    double step = ((double)(v->sample_rate > 0 ? v->sample_rate : XA_RATE) * (double)v->freq_ratio) / (double)XA_RATE;
+    if (step < 0.01) step = 0.01;
+    if (step > 16.0) step = 16.0;
+    double in_frames = 0.0;
+    for (int k = 0; k < v->qn; k++) {
+        const xabuf_t *b = &v->q[(v->qh + k) % XA_MAX_BUFS];
+        if (!b->data) continue;
+        uint32_t total = b->bytes / (uint32_t)bps;
+        uint32_t end = (b->play_len && b->play_begin + b->play_len <= total)
+                       ? (b->play_begin + b->play_len) : total;
+        double start = (k == 0) ? v->cur_pos : (double)b->play_begin;
+        if (end > start) in_frames += (double)end - start;
+        if ((k == 0 ? v->loops_left : b->loop_count) > 0) return 65536u;
+    }
+    if (in_frames <= 0.0) return 0;
+    double out = in_frames / step;
+    return out > 65536.0 ? 65536u : (uint32_t)out;
+}
+
 static void *xa_mixer_thread(void *arg)
 {
     (void)arg;
+    setpriority(PRIO_PROCESS, 0, -10);
     int sink_ok = w64_audio_sink_open(XA_RATE, 2) == 0;
     w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s)", XA_RATE, sink_ok ? "SDL3" : "null");
-    const int N = 480; /* 10 ms */
-    float mix[480 * 2];
-    int blocks = 0;
+    const int N = 256;          /* 5.33 ms — exact divisor of 512/1024/2048 */
+    const int TARGET_Q = 3584;  /* ~75 ms target buffer ahead of hardware playback */
+    const int LOW_Q = 1024;     /* ~21 ms low-water mark before flushing partial blocks */
+    float mix[256 * 2];
     float peak = 0.0f;
+    unsigned long stat_frames = 0, stat_cbs = 0, stat_waits = 0, stat_underruns = 0;
+    struct timespec last_log;
+    clock_gettime(CLOCK_MONOTONIC, &last_log);
     CPU *cb_cpu = NULL;
     struct { uint64_t cb, ctx; } done_cbs[64];
+    int was_active = 0;
+
     for (;;) {
-        if (sink_ok && w64_audio_sink_queued() > XA_RATE / 10) {
+        int queued = sink_ok ? w64_audio_sink_queued() : 0;
+        if (sink_ok && queued >= TARGET_Q) {
             usleep(4000);
             continue;
         }
-        memset(mix, 0, sizeof mix);
+
         int ndone = 0;
+        int nframes = N;
         pthread_mutex_lock(&g_xamu);
+
+        int active_voices = 0, data_voices = 0, starved_cb = 0;
+        uint32_t single_avail = 0;
         if (g_xa2.running) {
             for (int vi = 0; vi < XA_MAX_VOICES; vi++) {
-                xavoice_t *v = &g_voices[vi];
-                if (!v->used || v->kind != 1 || !v->playing || v->qn == 0) continue;
-                int bps = (v->bits_per_sample / 8) * (v->channels > 0 ? v->channels : 1);
-                if (bps <= 0) continue;
-                double step = ((double)(v->sample_rate > 0 ? v->sample_rate : XA_RATE) * (double)v->freq_ratio) / (double)XA_RATE;
-                if (step < 0.01) step = 0.01;
-                if (step > 16.0) step = 16.0;
-                float gl = v->volume * v->gain_l, gr = v->volume * v->gain_r;
-                for (int i = 0; i < N && v->qn > 0; i++) {
-                    xabuf_t *b = &v->q[v->qh];
-                    uint32_t total = b->bytes / (uint32_t)bps;
-                    uint32_t end = (b->play_len && b->play_begin + b->play_len <= total) ? (b->play_begin + b->play_len) : total;
-                    uint32_t fi = (uint32_t)v->cur_pos;
-                    if (fi >= end || !b->data) {
-                        if (v->loops_left > 0) {
-                            if (v->loops_left < 255) v->loops_left--;
-                            v->cur_pos = (double)b->loop_begin;
-                            continue;
-                        }
-                        if (v->callback && ndone < 64) {
-                            done_cbs[ndone].cb = v->callback;
-                            done_cbs[ndone].ctx = b->context;
-                            ndone++;
-                        }
-                        v->qh = (v->qh + 1) % XA_MAX_BUFS;
-                        v->qn--;
-                        v->cur_pos = v->qn > 0 ? (double)v->q[v->qh].play_begin : 0.0;
-                        v->loops_left = v->qn > 0 ? v->q[v->qh].loop_count : 0;
-                        continue;
-                    }
-                    float sl = read_sample(v, b, fi, 0);
-                    float sr = v->channels >= 2 ? read_sample(v, b, fi, 1) : sl;
-                    mix[i * 2 + 0] += sl * gl;
-                    mix[i * 2 + 1] += sr * gr;
-                    v->cur_pos += step;
-                    v->samples_played++;
+                const xavoice_t *v = &g_voices[vi];
+                if (!v->used || v->kind != 1 || !v->playing) continue;
+                active_voices++;
+                if (v->qn > 0) {
+                    data_voices++;
+                    uint32_t av = voice_avail_out_frames(v);
+                    single_avail = av;
+                    if (v->callback && av < (uint32_t)N) starved_cb = 1;
+                } else if (v->callback) {
+                    starved_cb = 1;
                 }
             }
         }
+
+        if (data_voices == 0) {
+            /* Never inject artificial silence blocks into SDL3 when no voice has queued data. */
+            if (was_active && active_voices > 0 && sink_ok && queued == 0)
+                stat_underruns++;
+            xa_cv_wait_ms_locked(10);
+            pthread_mutex_unlock(&g_xamu);
+            goto maybe_log;
+        }
+
+        if (starved_cb && sink_ok && queued >= LOW_Q) {
+            /* Wait briefly for UE5's AudioMixerRenderThread to submit the next buffer
+             * rather than draining dry and introducing silence gaps. */
+            stat_waits++;
+            xa_cv_wait_ms_locked(3);
+            pthread_mutex_unlock(&g_xamu);
+            continue;
+        }
+
+        if (data_voices == 1 && single_avail > 0 && single_avail < (uint32_t)N) {
+            /* Emit exact remaining frames instead of zero-padding the tail of the block. */
+            nframes = (int)single_avail;
+        }
+
+        was_active = 1;
+        memset(mix, 0, (size_t)nframes * 2 * sizeof(float));
+
+        for (int vi = 0; vi < XA_MAX_VOICES; vi++) {
+            xavoice_t *v = &g_voices[vi];
+            if (!v->used || v->kind != 1 || !v->playing || v->qn == 0) continue;
+            int bps = (v->bits_per_sample / 8) * (v->channels > 0 ? v->channels : 1);
+            if (bps <= 0) continue;
+            double step = ((double)(v->sample_rate > 0 ? v->sample_rate : XA_RATE) * (double)v->freq_ratio) / (double)XA_RATE;
+            if (step < 0.01) step = 0.01;
+            if (step > 16.0) step = 16.0;
+            float gl = v->volume * v->gain_l, gr = v->volume * v->gain_r;
+            int i = 0, guard = 0;
+            while (i < nframes && v->qn > 0 && guard++ < nframes + XA_MAX_BUFS * 2) {
+                xabuf_t *b = &v->q[v->qh];
+                uint32_t total = b->bytes / (uint32_t)bps;
+                uint32_t end = (b->play_len && b->play_begin + b->play_len <= total)
+                               ? (b->play_begin + b->play_len) : total;
+                uint32_t fi = (uint32_t)v->cur_pos;
+                if (fi >= end || !b->data) {
+                    if (v->loops_left > 0 && b->data && end > b->loop_begin) {
+                        if (v->loops_left < 255) v->loops_left--;
+                        v->cur_pos = (double)b->loop_begin;
+                        continue;
+                    }
+                    if (v->callback && ndone < 64) {
+                        done_cbs[ndone].cb = v->callback;
+                        done_cbs[ndone].ctx = b->context;
+                        ndone++;
+                    }
+                    v->qh = (v->qh + 1) % XA_MAX_BUFS;
+                    v->qn--;
+                    v->cur_pos = v->qn > 0 ? (double)v->q[v->qh].play_begin : 0.0;
+                    v->loops_left = v->qn > 0 ? v->q[v->qh].loop_count : 0;
+                    continue;
+                }
+                float sl = read_sample(v, b, fi, 0);
+                float sr = v->channels >= 2 ? read_sample(v, b, fi, 1) : sl;
+                mix[i * 2 + 0] += sl * gl;
+                mix[i * 2 + 1] += sr * gr;
+                v->cur_pos += step;
+                v->samples_played++;
+                i++;
+            }
+            /* Retire any buffer completed on the exact last frame immediately so OnBufferEnd
+             * wakes the producer thread without waiting for the next mix quantum. */
+            while (v->qn > 0) {
+                xabuf_t *b = &v->q[v->qh];
+                uint32_t total = b->bytes / (uint32_t)bps;
+                uint32_t end = (b->play_len && b->play_begin + b->play_len <= total)
+                               ? (b->play_begin + b->play_len) : total;
+                if ((uint32_t)v->cur_pos < end && b->data) break;
+                if (v->loops_left > 0 && b->data && end > b->loop_begin) {
+                    if (v->loops_left < 255) v->loops_left--;
+                    v->cur_pos = (double)b->loop_begin;
+                    break;
+                }
+                if (v->callback && ndone < 64) {
+                    done_cbs[ndone].cb = v->callback;
+                    done_cbs[ndone].ctx = b->context;
+                    ndone++;
+                }
+                v->qh = (v->qh + 1) % XA_MAX_BUFS;
+                v->qn--;
+                v->cur_pos = v->qn > 0 ? (double)v->q[v->qh].play_begin : 0.0;
+                v->loops_left = v->qn > 0 ? v->q[v->qh].loop_count : 0;
+            }
+        }
         pthread_mutex_unlock(&g_xamu);
+
+        for (int i = 0; i < nframes * 2; i++) {
+            float x = mix[i];
+            if (x > 1.0f) x = 1.0f; else if (x < -1.0f) x = -1.0f;
+            float ax = x < 0 ? -x : x;
+            if (ax > peak) peak = ax;
+            mix[i] = x;
+        }
+        if (sink_ok) w64_audio_sink_write(mix, nframes);
+        else usleep((useconds_t)((nframes * 1000000ULL) / XA_RATE));
+        stat_frames += (unsigned long)nframes;
+
         if (ndone > 0) {
             if (!cb_cpu) {
                 cb_cpu = calloc(1, sizeof(CPU));
@@ -154,19 +305,19 @@ static void *xa_mixer_thread(void *arg)
                     if (fn) w64_call(cb_cpu, fn, 2, done_cbs[ci].cb, done_cbs[ci].ctx);
                 }
             }
+            stat_cbs += (unsigned long)ndone;
         }
-        for (int i = 0; i < N * 2; i++) {
-            float x = mix[i];
-            if (x > 1.0f) x = 1.0f; else if (x < -1.0f) x = -1.0f;
-            float ax = x < 0 ? -x : x;
-            if (ax > peak) peak = ax;
-            mix[i] = x;
-        }
-        if (sink_ok) w64_audio_sink_write(mix, N);
-        else usleep(10000);
-        if (++blocks >= 1000) {
-            w64_log("[xaudio2] last 10 s: peak %.3f", peak);
-            blocks = 0; peak = 0.0f;
+
+    maybe_log:;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double dt = (double)(now.tv_sec - last_log.tv_sec) + (double)(now.tv_nsec - last_log.tv_nsec) * 1e-9;
+        if (dt >= 10.0) {
+            w64_log("[xaudio2] last 10 s: peak %.3f frames %lu cbs %lu waits %lu underruns %lu",
+                    peak, stat_frames, stat_cbs, stat_waits, stat_underruns);
+            last_log = now;
+            peak = 0.0f;
+            stat_frames = stat_cbs = stat_waits = stat_underruns = 0;
         }
     }
     return NULL;
@@ -174,8 +325,14 @@ static void *xa_mixer_thread(void *arg)
 
 static void xa_start_mixer(void)
 {
-    if (g_mixer_started) return;
+    pthread_mutex_lock(&g_xamu);
+    xa_cv_init();
+    if (g_mixer_started) {
+        pthread_mutex_unlock(&g_xamu);
+        return;
+    }
     g_mixer_started = 1;
+    pthread_mutex_unlock(&g_xamu);
     pthread_t th;
     if (pthread_create(&th, NULL, xa_mixer_thread, NULL) == 0) pthread_detach(th);
 }
@@ -245,7 +402,7 @@ static void xv_DestroyVoice_(CPU *c)
 }
 
 /* ---- IXAudio2SourceVoice methods (19..28) ---- */
-static void xsv_Start_(CPU *c) { xavoice_t *v = AP(0); pthread_mutex_lock(&g_xamu); if (v) v->playing = 1; pthread_mutex_unlock(&g_xamu); RET(0); }
+static void xsv_Start_(CPU *c) { xavoice_t *v = AP(0); pthread_mutex_lock(&g_xamu); if (v) { v->playing = 1; xa_cv_signal_locked(); } pthread_mutex_unlock(&g_xamu); RET(0); }
 static void xsv_Stop_(CPU *c) { xavoice_t *v = AP(0); pthread_mutex_lock(&g_xamu); if (v) v->playing = 0; pthread_mutex_unlock(&g_xamu); RET(0); }
 static void xsv_SubmitSourceBuffer_(CPU *c)
 {
@@ -268,6 +425,10 @@ static void xsv_SubmitSourceBuffer_(CPU *c)
         b->context = rd64(bp + 36);
         if (v->qn == 0) { v->cur_pos = (double)b->play_begin; v->loops_left = b->loop_count; }
         v->qn++;
+        xa_cv_signal_locked();
+    } else {
+        static int ovf_log = 0;
+        if (ovf_log++ < 8) w64_log("[xaudio2] SubmitSourceBuffer overflow (qn=%d)", v->qn);
     }
     pthread_mutex_unlock(&g_xamu);
     RET(0);
@@ -420,7 +581,7 @@ static void xa2_CreateMasteringVoice9_(CPU *c)
     w64_log("[xaudio2.9] CreateMasteringVoice (%d ch, %d Hz)", v->channels, v->sample_rate);
     RET(0);
 }
-static void xa2_StartEngine_(CPU *c) { g_xa2.running = 1; xa_start_mixer(); RET(0); }
+static void xa2_StartEngine_(CPU *c) { pthread_mutex_lock(&g_xamu); g_xa2.running = 1; xa_cv_signal_locked(); pthread_mutex_unlock(&g_xamu); xa_start_mixer(); RET(0); }
 static void xa2_StopEngine_(CPU *c) { g_xa2.running = 0; RETV(); }
 static void xa2_GetPerformanceData_(CPU *c) { if (A(1)) memset(AP(1), 0, 64); RETV(); }
 

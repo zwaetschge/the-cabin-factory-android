@@ -263,9 +263,45 @@ static void mkdirs(const char *path)
 }
 
 /* UE5 cleans up Saved/Config/Windows/Engine.ini after startup config flush, so refresh it on
- * every launch to keep TAA (r.AntiAliasingMethod=2, pinned ReadOnly in RAM by modules.c) active
- * instead of TSR (whose 1024-thread 75..207-barrier compute pass stalls Adreno 830 ~475..1185 ms).
- * Also seed balanced 60 fps defaults in GameUserSettings.ini on first launch only. */
+ * every launch to keep TAA (r.AntiAliasingMethod=2, pinned ReadOnly in RAM by modules.c) and
+ * static MetaHuman Groom hair (r.HairStrands.Simulation=0) active.
+ * Seed Lumen-enabled defaults (sg.GlobalIlluminationQuality=3) in GameUserSettings.ini on first
+ * launch, and migrate v0.1.0 configs once so upgrading players get proper Lumen indirect lighting. */
+static void migrate_gus_lumen(const char *gus_path, const char *userdir)
+{
+    char marker[1500];
+    snprintf(marker, sizeof marker, "%s/.cfg_lumen_v1", userdir);
+    if (access(marker, F_OK) == 0) return;
+    FILE *in = fopen(gus_path, "rb");
+    if (in) {
+        fseek(in, 0, SEEK_END);
+        long sz = ftell(in);
+        fseek(in, 0, SEEK_SET);
+        if (sz > 0 && sz < 65536) {
+            char *buf = malloc((size_t)sz + 1);
+            if (buf) {
+                size_t n = fread(buf, 1, (size_t)sz, in);
+                buf[n] = '\0';
+                fclose(in);
+                in = NULL;
+                int changed = 0;
+                char *p = strstr(buf, "sg.GlobalIlluminationQuality=");
+                if (p && (p[29] == '0' || p[29] == '1' || p[29] == '2')) { p[29] = '3'; changed = 1; }
+                p = strstr(buf, "sg.ReflectionQuality=");
+                if (p && (p[21] == '0' || p[21] == '1')) { p[21] = '2'; changed = 1; }
+                if (changed) {
+                    FILE *out = fopen(gus_path, "wb");
+                    if (out) { fwrite(buf, 1, n, out); fclose(out); }
+                }
+                free(buf);
+            }
+        }
+        if (in) fclose(in);
+    }
+    FILE *mf = fopen(marker, "w");
+    if (mf) { fputs("1\n", mf); fclose(mf); }
+}
+
 static void seed_ue5_config(const char *userdir, int sw, int sh)
 {
     char dir[1400], p[1500];
@@ -274,11 +310,16 @@ static void seed_ue5_config(const char *userdir, int sw, int sh)
     int aa = 2;
     const char *aa_env = getenv("W64_AA_METHOD");
     if (aa_env && *aa_env) aa = atoi(aa_env);
-    if (aa >= 0 && aa <= 3) {
+    int hair_sim = 0;
+    const char *hs_env = getenv("W64_HAIR_SIM");
+    if (hs_env && *hs_env) hair_sim = atoi(hs_env);
+    if ((aa >= 0 && aa <= 3) || hair_sim == 0) {
         snprintf(p, sizeof p, "%s/Engine.ini", dir);
         FILE *ef = fopen(p, "w");
         if (ef) {
-            fprintf(ef, "[/Script/Engine.RendererSettings]\nr.AntiAliasingMethod=%d\n", aa);
+            fprintf(ef, "[/Script/Engine.RendererSettings]\n");
+            if (aa >= 0 && aa <= 3) fprintf(ef, "r.AntiAliasingMethod=%d\n", aa);
+            if (hair_sim == 0) fprintf(ef, "r.HairStrands.Simulation=0\n");
             fclose(ef);
         }
     }
@@ -292,8 +333,8 @@ static void seed_ue5_config(const char *userdir, int sw, int sh)
                 "sg.ViewDistanceQuality=2\r\n"
                 "sg.AntiAliasingQuality=2\r\n"
                 "sg.ShadowQuality=2\r\n"
-                "sg.GlobalIlluminationQuality=1\r\n"
-                "sg.ReflectionQuality=1\r\n"
+                "sg.GlobalIlluminationQuality=3\r\n"
+                "sg.ReflectionQuality=2\r\n"
                 "sg.PostProcessQuality=2\r\n"
                 "sg.TextureQuality=2\r\n"
                 "sg.EffectsQuality=2\r\n"
@@ -310,6 +351,12 @@ static void seed_ue5_config(const char *userdir, int sw, int sh)
                 sw, sh, sw, sh);
             fclose(gf);
         }
+        char marker[1500];
+        snprintf(marker, sizeof marker, "%s/.cfg_lumen_v1", userdir);
+        FILE *mf = fopen(marker, "w");
+        if (mf) { fputs("1\n", mf); fclose(mf); }
+    } else {
+        migrate_gus_lumen(p, userdir);
     }
 }
 
@@ -325,7 +372,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
         FILE *cf = fopen(confp, "w");
         if (cf) {
-            fputs("d3d11.disableMsaa = True\nd3d11.relaxedBarriers = True\n", cf);
+            /* Keep strict UAV/compute barriers (d3d11.relaxedBarriers = False): relaxedBarriers
+             * breaks UE5 Lumen Screen Probe Gather indirect bounce lighting on Adreno 830. */
+            fputs("d3d11.disableMsaa = True\nd3d11.relaxedBarriers = False\n", cf);
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
         }
