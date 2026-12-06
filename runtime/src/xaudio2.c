@@ -14,6 +14,7 @@
 extern int  w64_audio_sink_open(int rate, int channels);
 extern void w64_audio_sink_write(const float *frames, int n);
 extern int  w64_audio_sink_queued(void);
+extern int  w64_audio_sink_dev_frames(void) __attribute__((weak));
 
 #define XA_RATE 48000
 #define XA_MAX_VOICES 128
@@ -145,15 +146,22 @@ static uint32_t voice_avail_out_frames(const xavoice_t *v)
 static void *xa_mixer_thread(void *arg)
 {
     (void)arg;
-    setpriority(PRIO_PROCESS, 0, -10);
+    setpriority(PRIO_PROCESS, 0, -16);
     int sink_ok = w64_audio_sink_open(XA_RATE, 2) == 0;
-    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s)", XA_RATE, sink_ok ? "SDL3" : "null");
+    int dev_frames = (sink_ok && w64_audio_sink_dev_frames) ? w64_audio_sink_dev_frames() : 1024;
+    if (dev_frames < 256) dev_frames = 256;
     const int N = 256;          /* 5.33 ms — exact divisor of 512/1024/2048 */
-    const int TARGET_Q = 3584;  /* ~75 ms target buffer ahead of hardware playback */
-    const int LOW_Q = 1024;     /* ~21 ms low-water mark before flushing partial blocks */
+    /* Keep at least 3x device pull size queued so back-to-back AAudio/SDL3 device pulls
+     * never drain g_astream below dev_frames (which causes SDL3 to zero-pad partial buffers). */
+    int target_q = dev_frames * 3;
+    if (target_q < 4096) target_q = 4096;
+    const int LOW_Q = dev_frames + 1024;
+    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d)",
+            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q);
     float mix[256 * 2];
     float peak = 0.0f;
-    unsigned long stat_frames = 0, stat_cbs = 0, stat_waits = 0, stat_underruns = 0;
+    unsigned long stat_frames = 0, stat_cbs = 0, stat_waits = 0, stat_underruns = 0, stat_qlow = 0;
+    int stat_q_min = 999999, stat_q_max = 0;
     struct timespec last_log;
     clock_gettime(CLOCK_MONOTONIC, &last_log);
     CPU *cb_cpu = NULL;
@@ -162,9 +170,12 @@ static void *xa_mixer_thread(void *arg)
 
     for (;;) {
         int queued = sink_ok ? w64_audio_sink_queued() : 0;
-        if (sink_ok && queued >= TARGET_Q) {
-            usleep(4000);
-            continue;
+        if (queued < stat_q_min) stat_q_min = queued;
+        if (queued > stat_q_max) stat_q_max = queued;
+        if (was_active && queued < dev_frames) stat_qlow++;
+        if (sink_ok && queued >= target_q) {
+            usleep(2000);
+            goto maybe_log;
         }
 
         int ndone = 0;
@@ -313,11 +324,13 @@ static void *xa_mixer_thread(void *arg)
         clock_gettime(CLOCK_MONOTONIC, &now);
         double dt = (double)(now.tv_sec - last_log.tv_sec) + (double)(now.tv_nsec - last_log.tv_nsec) * 1e-9;
         if (dt >= 10.0) {
-            w64_log("[xaudio2] last 10 s: peak %.3f frames %lu cbs %lu waits %lu underruns %lu",
-                    peak, stat_frames, stat_cbs, stat_waits, stat_underruns);
+            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d qlow %lu underruns %lu",
+                    dt, peak, stat_frames, dt > 0 ? (double)stat_frames / (dt * 1000.0) : 0.0,
+                    stat_cbs, stat_q_min, stat_q_max, stat_qlow, stat_underruns);
             last_log = now;
             peak = 0.0f;
-            stat_frames = stat_cbs = stat_waits = stat_underruns = 0;
+            stat_frames = stat_cbs = stat_waits = stat_underruns = stat_qlow = 0;
+            stat_q_min = 999999; stat_q_max = 0;
         }
     }
     return NULL;

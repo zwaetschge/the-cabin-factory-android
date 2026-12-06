@@ -36,7 +36,7 @@ Ein unabhängiger Clean-Room-**On-Device-Cranelift-Lazy-JIT-Port** (x86-64 → A
 
 - **Framerate (1280×720, UE 5.4 Lumen Ultra GI + Lumen High Reflexionen, TAA):** **38–40 FPS** in der Aufzug-Spiegel-Szene, **46–60 FPS** in der Fabrikhalle und in Cabin 1 (oder **60,0 FPS stabil** bei Global Illumination Mittel/Aus).
 - **Warmstart (Cache warm):** ca. 4–6 Sekunden vom Tippen auf *Spielen* bis zum Titelbildschirm (`156 MB` ARM64-JIT-Cache + `3,6 MB` Vulkan-Pipeline-Cache).
-- **Audio & Lifecycle:** XAudio2.9-48-kHz-Stereo-Audio aktiv (`Peak 0,42–1,00`, **`0` Underruns / `0` Waits**), ca. 1,06 GB PSS / 1,20 GB RSS, sauberer Hintergrund-/Resume-Wechsel.
+- **Audio & Lifecycle:** XAudio2.9-48,000-kHz-Stereo-Audio über AAudio MMAP (`Peak 0,42–1,00`, `q = 3328..4096`, **`0` Low-Queue-Events / `0` Underruns**), ca. 1,06 GB PSS / 1,20 GB RSS, sauberer Hintergrund-/Resume-Wechsel.
 
 ---
 
@@ -52,7 +52,7 @@ Ein unabhängiger Clean-Room-**On-Device-Cranelift-Lazy-JIT-Port** (x86-64 → A
 
 ## Installation
 
-1. `TheCabinFactory-Android-Lazy-0.1.1.apk` aus den [Releases](../../releases) herunterladen und installieren.
+1. `TheCabinFactory-Android-Lazy-0.1.2.apk` aus den [Releases](../../releases) herunterladen und installieren.
 2. **The Cabin Factory** öffnen und die eigene PC-Kopie auf einem von drei Wegen importieren:
    - **Ordner wählen:** PC-Spielordner direkt per Android-Ordnerauswahl importieren.
    - **Datenpaket (ZIP) wählen:** Ein ZIP-/ZIP64-Archiv des Spielordners öffnen (oder in `Android/obb/ch.plum.cabinfactory/` ablegen für automatisches Entpacken).
@@ -69,7 +69,7 @@ Für den Clean-Room-Lazy-JIT-Build werden keinerlei Spieldateien benötigt:
 ./build.sh --lazy
 ```
 
-Die signierte APK landet unter `out/TheCabinFactory-Android-Lazy-0.1.1.apk` (benötigt Docker).
+Die signierte APK landet unter `out/TheCabinFactory-Android-Lazy-0.1.2.apk` (benötigt Docker).
 
 ---
 
