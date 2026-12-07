@@ -31,3 +31,8 @@ Building the Android APK fetches and links the following open-source third-party
 
 ## Game Trademarks & Copyright
 *The Cabin Factory* is a trademark and copyrighted work of International Cat Studios and Future Friends Games. Unreal Engine is a trademark or registered trademark of Epic Games, Inc. This is an independent, unofficial open-source compatibility project and is not affiliated with or endorsed by International Cat Studios, Future Friends Games, or Epic Games, Inc. You must own a legal PC copy of the game to supply the game files.
+
+## libadrenotools
+- Repository: https://github.com/bylaws/libadrenotools
+- License: BSD-2-Clause
+- Usage: Optional custom Vulkan driver loader for Android (user-imported Adrenotools `.zip` / `.so` drivers, with automatic fallback to System Vulkan).

@@ -9,8 +9,8 @@ android {
         applicationId = "ch.plum.cabinfactory"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("CABINFACTORY_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -24,6 +24,7 @@ android {
             storePassword = System.getenv("CABINFACTORY_KEYSTORE_PASSWORD")
             keyAlias = System.getenv("CABINFACTORY_KEY_ALIAS")
             keyPassword = System.getenv("CABINFACTORY_KEY_PASSWORD")
+            enableV4Signing = false
         }
     }
     buildTypes {
