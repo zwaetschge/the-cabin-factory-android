@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
-project(cabinfactoryrecomp C CXX)
+project(cabinfactoryrecomp C CXX ASM)
 set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 option(W64_LAZY_JIT "Clean-room on-device Cranelift ARM64 JIT (zero lifted game code)" ON)
 set(DXVK_SOURCE "${ROOT}/build/dxvk-src" CACHE PATH "DXVK prepared by gfx/dxvk/prepare.py + shaders.py")
 set(CF_JIT_LIB "${ROOT}/jit/target/aarch64-linux-android/release/libcfjit.a" CACHE FILEPATH "Cranelift ARM64 static library for Lazy JIT")
+set(CF_AOT_BUNDLE "" CACHE FILEPATH "Optional precompiled ARM64 AOT bundle (.bin) linked into libmain.so (Self-Build AOT)")
 
 add_link_options("-Wl,-z,max-page-size=16384")
 
@@ -22,12 +23,31 @@ if(EXISTS ${ROOT}/third_party/libadrenotools/CMakeLists.txt)
   add_subdirectory(${ADRENO_DIR} adrenotools)
 endif()
 
+set(AOT_SOURCES "")
+if(CF_AOT_BUNDLE AND EXISTS "${CF_AOT_BUNDLE}")
+  set(AOT_ASM "${CMAKE_CURRENT_BINARY_DIR}/aot_bundle.S")
+  file(WRITE "${AOT_ASM}"
+    ".section .rodata.aot_bundle,\"a\",@progbits\n"
+    ".balign 16\n"
+    ".globl w64_aot_bundle_start\n"
+    ".hidden w64_aot_bundle_start\n"
+    "w64_aot_bundle_start:\n"
+    "  .incbin \"${CF_AOT_BUNDLE}\"\n"
+    ".globl w64_aot_bundle_end\n"
+    ".hidden w64_aot_bundle_end\n"
+    "w64_aot_bundle_end:\n")
+  list(APPEND AOT_SOURCES "${AOT_ASM}")
+endif()
+
 file(GLOB RT_SOURCES CONFIGURE_DEPENDS ${ROOT}/runtime/src/*.c)
 add_library(main SHARED ${CMAKE_CURRENT_SOURCE_DIR}/android_main.c ${CMAKE_CURRENT_SOURCE_DIR}/vk_driver.cpp ${RT_SOURCES} ${ROOT}/runtime/include/eh64.c
-    ${ROOT}/gfx/hp_d3d11.cpp)
+    ${ROOT}/gfx/hp_d3d11.cpp ${AOT_SOURCES})
 target_include_directories(main PRIVATE ${ROOT}/runtime/include ${ROOT}/runtime/src ${ROOT}/third_party/stb)
 if(W64_LAZY_JIT)
   target_compile_definitions(main PRIVATE W64_LAZY_JIT=1)
+endif()
+if(AOT_SOURCES)
+  target_compile_definitions(main PRIVATE W64_AOT_BUNDLE=1)
 endif()
 if(ADRENO_DIR)
   target_compile_definitions(main PRIVATE HP_ADRENOTOOLS=1)

@@ -1,5 +1,6 @@
-# Standalone build environment for Pizza Tower Android (Clean-Room Cranelift ARM64 Lazy JIT).
+# Standalone build environment for The Cabin Factory Android (Dual-Mode: Clean-Room Lazy JIT & Self-Build AOT).
 #   ./build.sh --lazy
+#   ./build.sh "/path/to/The Cabin Factory"
 FROM debian:bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -75,7 +75,13 @@ _Static_assert(offsetof(SeCpu, mxcsr) == 500, "SeCpu.mxcsr offset mismatch");
 
 /* Rust exports from jit/src/lib.rs */
 extern void w64_jit_set_eh_hook(void *eh_call_fn);
+extern void w64_jit_set_aot_bundle(const uint8_t *ptr, size_t len);
 extern int32_t w64_jit_init(uint64_t image_base, const uint8_t *image_bytes, size_t image_size, const char *cache_dir);
+
+/* Weak symbols populated only in Self-Build AOT APKs via generated aot_bundle.S (.incbin).
+ * NULL in clean-room Lazy-JIT APKs. */
+extern const uint8_t w64_aot_bundle_start[] __attribute__((weak));
+extern const uint8_t w64_aot_bundle_end[]   __attribute__((weak));
 extern int32_t w64_jit_add_image(uint64_t image_base, const uint8_t *image_bytes, size_t image_size);
 extern int32_t w64_jit_call(SeCpu *c, uint64_t target);
 extern int32_t w64_jit_call_raw(SeCpu *c, uint64_t target);
@@ -207,6 +213,12 @@ int w64_jit_setup(const char *userdir)
     snprintf(cdir, sizeof cdir, "%s/jit_cache", userdir && *userdir ? userdir : ".");
     mkdir(cdir, 0777);
     w64_jit_set_eh_hook((void *)(uintptr_t)w64_jit_eh_call);
+    int has_aot = 0;
+    if (w64_aot_bundle_start && w64_aot_bundle_end && w64_aot_bundle_end > w64_aot_bundle_start) {
+        size_t aot_len = (size_t)(w64_aot_bundle_end - w64_aot_bundle_start);
+        w64_jit_set_aot_bundle(w64_aot_bundle_start, aot_len);
+        has_aot = 1;
+    }
     if (w64_jit_init(g_mods[0].base, (const uint8_t *)(uintptr_t)g_mods[0].base,
                      (size_t)g_mods[0].size, cdir) != 0) {
         w64_log("[jit] w64_jit_init failed");
@@ -221,7 +233,8 @@ int w64_jit_setup(const char *userdir)
     }
     uint64_t comp = 0, cached = 0;
     w64_jit_stats(&comp, &cached);
-    w64_log("[jit] Lazy JIT ready (%d PE images, %llu cached functions from %s)",
+    w64_log("[jit] %s ready (%d PE images, %llu precompiled/cached functions, cache=%s)",
+            has_aot ? "AOT + Lazy-JIT fallback" : "Lazy JIT",
             g_nmods, (unsigned long long)cached, cdir);
     g_jit_ready = 1;
     return 0;

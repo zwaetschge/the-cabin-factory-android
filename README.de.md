@@ -1,4 +1,4 @@
-# The Cabin Factory für Android (Clean-Room Lazy JIT)
+# The Cabin Factory für Android (Clean-Room Lazy JIT & Self-Build AOT)
 
 <p align="center">
   <img src="docs/icon_512.png" width="128" alt="The Cabin Factory Android Icon" />
@@ -6,15 +6,17 @@
 
 *[English Version](README.md)*
 
-Ein unabhängiger Clean-Room-**On-Device-Cranelift-Lazy-JIT-Port** (x86-64 → ARM64) für **The Cabin Factory** (Unreal Engine 5.4, Win64, Direct3D 11 `PCD3D_SM5`) auf Android (`arm64-v8a`, Vulkan 1.1+).
+Ein unabhängiger Clean-Room-**Dual-Mode-Port** (**vorgefertigte Clean-Room-Lazy-JIT-APK** + **reproduzierbarer Self-Build-ARM64-AOT-Pfad mit Lazy-JIT-Fallback**) für **The Cabin Factory** (Unreal Engine 5.4, Win64, Direct3D 11 `PCD3D_SM5`) auf Android (`arm64-v8a`, Vulkan 1.1+).
 
-> **Rechtlicher Hinweis / Clean-Room:** Dieses Repository und die veröffentlichte APK enthalten **keinerlei** urheberrechtlich geschützten Spielcode, null geliftete Spielsymbole und keine Spiel-Assets. Du benötigst die Dateien deiner eigenen legalen PC-Kopie von *The Cabin Factory* (Steam oder DRM-frei).
+> **Rechtlicher Hinweis / Clean-Room:** Dieses Repository und die veröffentlichte Lazy-JIT-APK enthalten **keinerlei** urheberrechtlich geschützten Spielcode, null geliftete Spielsymbole und keine Spiel-Assets. Du benötigst die Dateien deiner eigenen legalen PC-Kopie von *The Cabin Factory* (Steam oder DRM-frei).
 
 ---
 
 ## Funktionen
 
-- **Clean-Room On-Device Cranelift Lazy JIT (`jit/`):** Dekodiert und kompiliert x86-64-`.pdata`-Funktionen bei Bedarf direkt auf dem Gerät zu nativem ARM64-Maschinencode (`0` geliftete Symbole in `libmain.so`).
+- **Dual-Mode-Ausführung (Lazy JIT + Self-Build AOT):**
+  - **Vorgefertigte Clean-Room Lazy JIT (`./build.sh --lazy`):** Dekodiert und kompiliert x86-64-`.pdata`-Funktionen bei Bedarf direkt auf dem Gerät zu nativem ARM64-Maschinencode (`0` geliftete Symbole in `libmain.so`).
+  - **Self-Build AOT (`./build.sh "/pfad/zu/The Cabin Factory"`):** Kreuzkompiliert alle `.pdata`-Funktionen, den OEP (inkl. unverschlüsseltem SteamStub-3.1-OEP-Restore), TLS-Callbacks, Exporte und direkte Leaf-Aufrufe deiner eigenen `CabinFactory-Win64-Shipping.exe` vorab am PC per Cranelift (`cf-aot`) zu nativem ARM64-Maschinencode in `libmain.so` — ohne Erststart-JIT-Ruckler und mit automatischem **Lazy-JIT-Fallback** für nicht erfasste oder dynamische Ziele.
 - **Persistenter ASLR-sicherer Disk-Cache:** Kompilierte Funktionen werden in `Android/data/ch.plum.cabinfactory/files/user/jit_cache/` (`cfjit-v1-aarch64-<sha16>.bin`) anhand des `.text`-Section-Hashes zwischengespeichert (~4–6 s Warmstart). Im Launcher steht eine Schaltfläche **JIT-Cache leeren** bereit.
 - **Versionsagnostisch (Steam & DRM-frei):** Funktioniert sowohl mit der Steam-Version (transparentes SteamStub-3.1-OEP-Restore rein im Arbeitsspeicher ohne Änderung der Originaldateien) als auch mit DRM-freien PC-Kopien.
 - **Direct3D 11 → Vulkan (Mobil-optimiertes Lumen GI & TAA auf Adreno):** Nutzt die vorgekochten `PCD3D_SM5`-Shader der Unreal Engine 5.4 über DXVK Native 1.9.2b (`-d3d11 -nosplash`), inkl. Fence-basiertem `DxvkGpuEvent`, opakem Swapchain-Alpha (`o_color.a = 1.0f`), automatischem TAA (`r.AntiAliasingMethod=2`) gegen den Adreno-TSR-Stall, statischen MetaHuman-Groom-Haaren (`r.HairStrands.Simulation=0`) sowie einem mobil-optimierten Lumen-High- & 1-Ray-VSM-Profil (`Scalability.ini` / `Engine.ini`) für hohe FPS und geringere GPU-Last.
@@ -61,15 +63,31 @@ Ein unabhängiger Clean-Room-**On-Device-Cranelift-Lazy-JIT-Port** (x86-64 → A
 
 ---
 
-## Selbst bauen
+## Selbst bauen (Dual-Mode)
 
-Für den Clean-Room-Lazy-JIT-Build werden keinerlei Spieldateien benötigt:
+Benötigt Docker (Linux, macOS oder Windows mit WSL2 / Git Bash).
+
+### Option A: Clean-Room Lazy-JIT-APK (keine Spieldateien beim Build nötig)
 
 ```sh
 ./build.sh --lazy
 ```
 
-Die signierte APK landet unter `out/TheCabinFactory-Android-Lazy-0.1.3.apk` (benötigt Docker).
+Erzeugt `out/TheCabinFactory-Android-Lazy-<version>.apk` (`0` spielabgeleitete Symbole oder Bytes).
+
+### Option B: Self-Build AOT-APK (mit Lazy-JIT-Fallback, aus deiner eigenen PC-Kopie)
+
+Übergib deinen PC-Spielordner (oder direkt `CabinFactory-Win64-Shipping.exe`). Deine Spieldateien werden im Docker-Container ausschließlich lesend (`:ro`) eingebunden und niemals verändert oder ins Repository übernommen:
+
+```sh
+./build.sh "/pfad/zu/The Cabin Factory"
+# oder direkt:
+./build.sh "/pfad/zu/CabinFactory-Win64-Shipping.exe"
+```
+
+Unter Windows (WSL2) gib den `/mnt/c/...`-Pfad in der WSL2-Shell an (z. B. `./build.sh "/mnt/c/Program Files (x86)/Steam/steamapps/common/The Cabin Factory"`).
+
+`tools/build.sh` kompiliert über `cf-aot` parallel auf allen CPU-Kernen die x86-64-Funktionen vorab zu nativem ARM64-Code (`build/aot/cf_aot_arm64.bin`), linkt das AOT-Bundle zusammen mit dem Lazy-JIT-Fallback in `libmain.so` und erzeugt `out/TheCabinFactory-Android-AOT-<version>.apk` sowie `out/SHA256SUMS.txt`. Weniger RAM? Nutze `JOBS=4 ./build.sh ...`.
 
 ---
 

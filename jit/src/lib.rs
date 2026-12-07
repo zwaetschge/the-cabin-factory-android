@@ -15,8 +15,11 @@ use crate::cache::{DiskCache, FLAG_EH};
 use crate::cpu::*;
 use crate::decoder::MappedPe;
 use core::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
+
+static AOT_BUNDLE_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+static AOT_BUNDLE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 struct JitEngine {
     images: RwLock<Vec<MappedPe>>,
@@ -149,6 +152,14 @@ pub unsafe extern "C" fn w64_jit_set_eh_hook(eh_call_fn: *mut c_void) {
     memory::EH_CALL_HOOK.store(eh_call_fn, Ordering::Release);
 }
 
+/// Register an optional precompiled ARM64 AOT bundle linked into `libmain.so`
+/// (present only in self-built AOT APKs; NULL in clean-room Lazy-JIT APKs).
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_set_aot_bundle(ptr: *const u8, len: usize) {
+    AOT_BUNDLE_PTR.store(ptr as *mut u8, Ordering::Release);
+    AOT_BUNDLE_LEN.store(len, Ordering::Release);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn w64_jit_init(
     image_base: u64,
@@ -190,6 +201,14 @@ pub unsafe extern "C" fn w64_jit_init(
     let pe_sha16 = sha256::sha256_hex_prefix(hash_slice, 8);
 
     eng.nt_table.clear();
+    let aot_ptr = AOT_BUNDLE_PTR.load(Ordering::Acquire);
+    let aot_len = AOT_BUNDLE_LEN.load(Ordering::Acquire);
+    let aot_loaded = if !aot_ptr.is_null() && aot_len >= 24 {
+        let aot_slice = core::slice::from_raw_parts(aot_ptr, aot_len);
+        cache::load_from_slice(aot_slice, image_size as u64, &eng.arena, &eng.nt_table)
+    } else {
+        0
+    };
     let cache_dir_str = if !cache_dir.is_null() {
         CStr::from_ptr(cache_dir).to_str().unwrap_or("")
     } else {
@@ -202,17 +221,19 @@ pub unsafe extern "C" fn w64_jit_init(
         &eng.arena,
         &eng.nt_table,
     );
-    eng.cache_loaded_count.store(loaded as u64, Ordering::Relaxed);
+    eng.cache_loaded_count
+        .store((aot_loaded + loaded) as u64, Ordering::Relaxed);
     *eng.cache.write().unwrap() = dc;
 
     eprintln!(
-        "[jit] init base=0x{:x} size=0x{:x} code=0x{:x}..0x{:x} pdata={} eh={} cached={} sha16={}",
+        "[jit] init base=0x{:x} size=0x{:x} code=0x{:x}..0x{:x} pdata={} eh={} aot={} cached={} sha16={}",
         pe.base,
         pe.size,
         pe.code_lo,
         pe.code_hi,
         pe.pdata.len(),
         pe.eh_funcs.len(),
+        aot_loaded,
         loaded,
         pe_sha16
     );

@@ -7,7 +7,11 @@ description = "Clean-room on-device x86-64 to ARM64/x86-64 JIT backend for The C
 
 [lib]
 name = "cfjit"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "cf-aot"
+path = "src/bin/cf_aot.rs"
 
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
