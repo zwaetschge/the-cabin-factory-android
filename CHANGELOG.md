@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.4 (2026-12-13) — On-Demand `DD-Turnip-Emu`, Gyro Aiming, Plum Branding, 16-KiB Packaging & Dual-Mode AOT
+
+- **On-Demand `Droid-Deck/Drivers` (`DD-Turnip-Emu`) & Custom Vulkan Driver Support (`CustomDriverManager.java`, `vk_driver.cpp`):**
+  - Removed any bundled `libvulkan_turnip.so` from `jniLibs/` (clean 15 MB APK, zero GPL-3.0 bundling).
+  - Added 1-tap `Download / Update DD-Turnip` in the Launcher (fetches latest `DD-Turnip-Emu-v*.zip` + mandatory `.sha256` verification into `files/drivers/dd-turnip-<ver>/`, preserving `meta.json`, `NOTICE`, and `LICENSES/`), alongside `Auto | Turnip (DD-Turnip) | System | Custom (SAF .zip/.so)`.
+  - Pre-flight ELF64 AArch64, `meta.json` `minApi`, and `PT_LOAD` page-size alignment checks plus `.vk_boot_pending` crash-guard fallback to System Vulkan and single-line active driver/Mesa version logging in `vk_driver_last.txt` and Copy/Export Log headers.
+  - Hardware-tuned `Auto` mode: prefers on-demand `DD-Turnip-Emu` on Adreno 6xx/7xx and System Qualcomm Vulkan on Adreno 8xx (a830/a840) after live Odin 3 testing showed Mesa Turnip 27 producing 32×32 Lumen ScreenProbeGather tile artifacts in UE 5.4 DXVK 1.9.2b (`Turnip` and `Custom` remain selectable manually); Mali/Immortalis/Xclipse stay on System. Added `d3d11.floatControls = False` in `dxvk.conf`.
+- **Gyro Aiming & Input Polish (`CabinActivity.java`, `PadView.java`, `Launcher.java`):**
+  - Added optional **Gyro Aiming** in the Launcher (EN + DE, default Off: `Off | While Aiming (L2/LT) | Always On`, sensitivity `50%–200%`, orientation-aware `Sensor.TYPE_GYROSCOPE` with `0.03 rad/s` deadzone and clean `onPause` unregister; hidden on devices without a gyroscope).
+  - Added `FLAG_KEEP_SCREEN_ON`, display cutout support, Xiaomi/POCO phantom-gamepad sensor filtering, automatic touch-overlay hiding on physical gamepad input, and dedicated `:game` process teardown for clean relaunches without Force Stop.
+- **Launcher Branding, SD-Card Support, 16-KiB Alignment & Diagnostics:**
+  - Added official trimmed transparent **Plum Productions** logo (`res/drawable-nodpi/plum_productions_logo.png`, `1086×933`) in a responsive `186 dp` Top-Hero layout clickable to `https://github.com/zwaetschge`, plus Android 15 edge-to-edge system-bar inset padding.
+  - Added removable microSD auto-discovery (`getExternalFilesDirs`) and 1-tap **Copy Log (100 Lines)** + **Export Log (GitHub)** via SAF (`ACTION_CREATE_DOCUMENT`).
+  - Enabled 16-KiB ELF & APK packaging (`-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, `useLegacyPackaging = false`, `zipalign -P 16 4`) and v2+v3 signing (`--v4-signing-enabled false`, same persistent signing key, `versionCode = 6`).
+- **Dual-Mode Self-Build AOT (`tools/build.sh`, `jit/src/bin/cf_aot.rs`):**
+  - Reproducible Docker Self-Build ARM64 AOT path (`./build.sh "/path/to/The Cabin Factory"`) with automatic Lazy-JIT fallback alongside the prebuilt clean-room Lazy-JIT APK (`0` lifted symbols).
+- **Device Verification (Odin 3 · Snapdragon 8 Elite / Adreno 830, Android 15):**
+  - Verified 1-tap `DD-Turnip-Emu v1.6.0` (`Mesa 27.0.0-devel git-dbfb907dbf`) SHA-256 download & `.vk_boot_pending` clear, `186 dp` Plum Productions logo legibility, artifact-free **48.3 FPS** 3D elevator mirror scene in `Auto` mode (`System Vulkan 1.3.284`), exact **48.0 kHz** AAudio MMAP (`peak 0.581`, `q 3328..4096`, `0` underruns), touch look, and clean Background → Resume 3D recovery.
+
 ## 0.1.3 (2026-12-06) — GPU, Lumen & Thermal Performance Optimization
 
 - **Mobile-Tuned Lumen High Profile (`android/native/android_main.c`):**

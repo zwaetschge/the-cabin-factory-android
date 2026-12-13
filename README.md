@@ -21,8 +21,9 @@ An independent, clean-room **Dual-Mode** compatibility port (**Prebuilt Clean-Ro
 - **Version-Agnostic (Steam & DRM-Free):** Works with both Steam (transparent in-memory SteamStub 3.1 x64 OEP restore, leaving disk files untouched) and DRM-free PC installations.
 - **Direct3D 11 → Vulkan (Mobile-Tuned Lumen GI & TAA on Adreno):** Runs UE 5.4's cooked `PCD3D_SM5` shaders via DXVK Native 1.9.2b (`-d3d11 -nosplash`), with fence-backed `DxvkGpuEvent`, opaque swapchain present alpha (`o_color.a = 1.0f`), automatic TAA (`r.AntiAliasingMethod=2`) to avoid Adreno's TSR barrier stall, static MetaHuman Groom hair (`r.HairStrands.Simulation=0`), and a mobile-tuned Lumen High + 1-ray VSM profile (`Scalability.ini` / `Engine.ini`) for high FPS and lower GPU load.
 - **Zero-Stutter Native Audio:** Low-jitter XAudio2.9 software stereo mixer (256-frame quantum, condvar wakeup, 64-buffer queue, `WAVEFORMATEXTENSIBLE` float support, `IXAudio2VoiceCallback::OnBufferEnd` streaming) over SDL3/AAudio (`0` underruns).
-- **Controls:** Native XInput hardware gamepad support, auto-hiding on-screen touch overlay (`PadView`), touch drag first-person look, tap-to-click UI, and USB/Bluetooth keyboard support.
-- **Bilingual Launcher (EN/DE):** Automatically follows Android system language (English default, German `values-de`).
+- **Controls:** Native XInput hardware gamepad support, auto-hiding on-screen touch overlay (`PadView`), optional **Gyro Aiming** (`Off | While Aiming (L2/LT) | Always On`, sensitivity `50%–200%`), touch drag first-person look, tap-to-click UI, and USB/Bluetooth keyboard support.
+- **Vulkan Driver Manager (On-Demand `DD-Turnip-Emu` & Custom SAF):** 1-tap SHA-256-verified downloader/updater for `Droid-Deck/Drivers` (`DD-Turnip-Emu`), custom Adrenotools `.zip`/`.so` import, `Auto | Turnip | System | Custom` selection, pre-flight `minApi`/page-size checks, and `.vk_boot_pending` crash-guard fallback.
+- **Bilingual Launcher (EN/DE):** Automatically follows Android system language (English default, German `values-de`), with SD-card auto-detection (`getExternalFilesDirs`), 1-tap Copy Log, and Export Log for GitHub (SAF).
 
 ---
 
@@ -54,7 +55,7 @@ An independent, clean-room **Dual-Mode** compatibility port (**Prebuilt Clean-Ro
 
 ## Installation
 
-1. Download and install `TheCabinFactory-Android-Lazy-0.1.3.apk` from [Releases](../../releases).
+1. Download and install `TheCabinFactory-Android-Lazy-0.1.4.apk` from [Releases](../../releases).
 2. Open **The Cabin Factory** and import your PC copy using one of three methods:
    - **Choose Folder:** Select your PC game folder directly via Android's folder picker.
    - **Choose Data Pack (ZIP):** Select a ZIP/ZIP64 archive of your PC game folder (or place it in `Android/obb/ch.plum.cabinfactory/` for automatic unpacking).

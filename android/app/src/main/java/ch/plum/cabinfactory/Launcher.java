@@ -2,17 +2,24 @@ package ch.plum.cabinfactory;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.hardware.Sensor;
+import android.hardware.SensorManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -21,35 +28,85 @@ import android.widget.TextView;
 import java.io.File;
 import java.util.Locale;
 
-/** Start screen: locates or imports The Cabin Factory PC data and launches the game. */
+/** Start screen: locates or imports The Cabin Factory PC data (internal, SD card, SAF folder/ZIP) and launches the game. */
 public class Launcher extends Activity {
     private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, PICK_EXPORT_LOG = 4;
+    private static final String PLUM_GITHUB_URL = "https://github.com/zwaetschge";
     static final String PREFS = "cabinfactory";
     static final String PREF_FULL_RES = "full_res";
+    static final String PREF_GYRO_MODE = "gyro_mode";
+    static final String PREF_GYRO_SENS = "gyro_sens";
+    private static final int[] GYRO_SENS_CHOICES = { 50, 100, 150, 200 };
+
     private TextView status;
     private ProgressBar bar;
-    private Button play, importBtn, packBtn, clearJitBtn, driverBtn, importDrvBtn, removeDrvBtn, copyLogBtn, exportLogBtn;
+    private Button play, importBtn, packBtn;
+    private Button gyroBtn, gyroSensBtn;
+    private Button clearJitBtn, driverBtn, downloadDdBtn, importDrvBtn, removeDrvBtn, copyLogBtn, exportLogBtn;
     private CustomDriverManager customDrivers;
     private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
+    private boolean driverBusy = false;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    /** Where the game data is imported to (Launcher import, USB copy). */
+    /** Default internal app-specific game directory. */
     static File importDir(Activity a) { return new File(a.getExternalFilesDir(null), "game"); }
-    /** Where Plum Hub's store puts the app's companion files (its OBB folder). */
+    /** Plum Hub / OBB companion directory. */
     static File obbDir(Activity a) { return a.getObbDir(); }
-    /** The game data the game runs from: the imported copy, else the Plum Hub download. */
+
+    /**
+     * Locates an installed The Cabin Factory folder across primary external files,
+     * removable SD cards (getExternalFilesDirs), and OBB directories.
+     */
     static File gameDir(Activity a) {
-        File imp = importDir(a);
-        if (GameImporter.installed(imp)) return imp;
-        File obb = obbDir(a);
-        if (obb != null && GameImporter.installed(obb)) return obb;
-        return imp;
+        File[] extDirs = a.getExternalFilesDirs(null);
+        if (extDirs != null) {
+            for (File root : extDirs) {
+                if (root == null) continue;
+                File g = new File(root, "game");
+                if (GameImporter.installed(g)) return g;
+            }
+        }
+        File[] obbs = a.getObbDirs();
+        if (obbs != null) {
+            for (File obb : obbs) {
+                if (obb != null && GameImporter.installed(obb)) return obb;
+            }
+        }
+        return importDir(a);
     }
+
+    /** Picks the external files volume with the most free space (supports microSD). */
+    static File bestImportDir(Activity a) {
+        File best = importDir(a);
+        long bestFree = GameImporter.freeBytes(best);
+        File[] extDirs = a.getExternalFilesDirs(null);
+        if (extDirs != null) {
+            for (File root : extDirs) {
+                if (root == null) continue;
+                File cand = new File(root, "game");
+                try {
+                    long free = GameImporter.freeBytes(cand);
+                    if (free > bestFree + (1L << 30)) {
+                        best = cand;
+                        bestFree = free;
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+        return best;
+    }
+
     static File userDir(Activity a) { return new File(a.getExternalFilesDir(null), "user"); }
     static File jitCacheDir(Activity a) { return new File(userDir(a), "jit_cache"); }
 
     private int dp(int v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
+    private SharedPreferences prefs() { return getSharedPreferences(PREFS, MODE_PRIVATE); }
+
+    private boolean hasGyroscope() {
+        SensorManager sm = (SensorManager) getSystemService(SENSOR_SERVICE);
+        return sm != null && sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null;
+    }
 
     private static long dirSize(File f) {
         if (f == null || !f.exists()) return 0L;
@@ -68,6 +125,23 @@ public class Launcher extends Activity {
         f.delete();
     }
 
+    private String gyroLabel(String mode) {
+        if ("aim".equals(mode)) return getString(R.string.gyro_aim);
+        if ("always".equals(mode)) return getString(R.string.gyro_always);
+        return getString(R.string.gyro_off);
+    }
+
+    private void updateGyroControls() {
+        SharedPreferences sp = prefs();
+        String gyro = sp.getString(PREF_GYRO_MODE, "off");
+        int gyroSens = sp.getInt(PREF_GYRO_SENS, 100);
+        if (gyroBtn != null) gyroBtn.setText(getString(R.string.btn_gyro, gyroLabel(gyro)));
+        if (gyroSensBtn != null) {
+            gyroSensBtn.setText(getString(R.string.btn_gyro_sens, gyroSens));
+            gyroSensBtn.setEnabled(!"off".equals(gyro));
+        }
+    }
+
     private void updateJitCacheButton() {
         if (clearJitBtn == null) return;
         long bytes = dirSize(jitCacheDir(this));
@@ -84,32 +158,67 @@ public class Launcher extends Activity {
         String modeLabel;
         if ("system".equals(mode)) {
             modeLabel = getString(R.string.drv_mode_system);
-        } else if ("turnip".equals(mode) && customDrivers.hasBundledTurnip()) {
-            modeLabel = getString(R.string.drv_mode_turnip);
+        } else if ("turnip".equals(mode)) {
+            modeLabel = customDrivers.hasDdTurnip()
+                    ? getString(R.string.drv_mode_turnip, customDrivers.getDdVersion())
+                    : getString(R.string.drv_mode_turnip_none);
         } else if ("custom".equals(mode)) {
             modeLabel = customDrivers.hasInstalled()
                     ? getString(R.string.drv_mode_custom, customDrivers.getName())
                     : getString(R.string.drv_mode_custom_none);
         } else {
-            modeLabel = getString(R.string.drv_mode_auto);
+            modeLabel = customDrivers.hasDdTurnip()
+                    ? getString(R.string.drv_mode_auto_dd, customDrivers.getDdVersion())
+                    : getString(R.string.drv_mode_auto);
         }
         driverBtn.setText(getString(R.string.btn_vulkan_driver, modeLabel));
+        driverBtn.setEnabled(!driverBusy);
+
+        if (downloadDdBtn != null) {
+            if (customDrivers.hasDdTurnip()) {
+                downloadDdBtn.setText(getString(R.string.btn_update_turnip, customDrivers.getDdVersion()));
+            } else {
+                downloadDdBtn.setText(R.string.btn_download_turnip);
+            }
+            downloadDdBtn.setEnabled(!driverBusy);
+        }
+        if (importDrvBtn != null) importDrvBtn.setEnabled(!driverBusy);
         if (removeDrvBtn != null) {
             boolean has = customDrivers.hasInstalled();
             removeDrvBtn.setVisibility(has ? View.VISIBLE : View.GONE);
             if (has) removeDrvBtn.setText(getString(R.string.btn_remove_driver, customDrivers.getName()));
+            removeDrvBtn.setEnabled(!driverBusy);
         }
     }
 
     private void cycleDriverMode() {
-        String[] modes = customDrivers.hasBundledTurnip()
-                ? new String[] { "auto", "turnip", "system", "custom" }
-                : new String[] { "auto", "system", "custom" };
+        String[] modes = { "auto", "turnip", "system", "custom" };
         String cur = customDrivers.getMode();
         int idx = 0;
         for (int i = 0; i < modes.length; i++) if (modes[i].equals(cur)) idx = i;
         customDrivers.setMode(modes[(idx + 1) % modes.length]);
         updateDriverControls();
+    }
+
+    private void downloadDroidDeckTurnip() {
+        if (driverBusy) return;
+        driverBusy = true;
+        updateDriverControls();
+        bar.setVisibility(View.VISIBLE);
+        bar.setProgress(0);
+        status.setText(R.string.drv_downloading);
+        new Thread(() -> {
+            CustomDriverManager.Result r = customDrivers.downloadLatestDroidDeckTurnip((msg, pct) -> ui.post(() -> {
+                status.setText(msg);
+                bar.setProgress(Math.max(0, Math.min(1000, pct * 10)));
+            }));
+            ui.post(() -> {
+                driverBusy = false;
+                bar.setVisibility(View.GONE);
+                updateDriverControls();
+                status.setText(r.message);
+            });
+        }, "dd-turnip-dl").start();
     }
 
     private void pickCustomDriver() {
@@ -125,19 +234,27 @@ public class Launcher extends Activity {
 
     private String buildDiagnosticHeader() {
         String abi = android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "?";
+        String ddInfo = customDrivers.hasDdTurnip()
+                ? (customDrivers.getDdName() + " [" + customDrivers.getDdDescription() + "]")
+                : "not installed";
         String customInfo = customDrivers.hasInstalled()
                 ? (customDrivers.getName() + " (" + customDrivers.getPath() + ")")
                 : "none";
         String lastNative = readSmallFile(new File(userDir(this), "vk_driver_last.txt"), "(not started yet)").trim();
-        boolean fullRes = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_FULL_RES, false);
+        SharedPreferences sp = prefs();
+        boolean fullRes = sp.getBoolean(PREF_FULL_RES, false);
+        String gyro = sp.getString(PREF_GYRO_MODE, "off");
+        int gyroSens = sp.getInt(PREF_GYRO_SENS, 100);
         return "=== CabinFactory Diagnostics ===\n"
                 + "App: " + BuildConfig.VERSION_NAME + " (versionCode=" + BuildConfig.VERSION_CODE
                 + ", mode=" + (BuildConfig.LAZY_JIT ? "Lazy JIT" : "AOT + Lazy JIT") + ")\n"
                 + "Device: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
                 + " (Android " + android.os.Build.VERSION.RELEASE + ", SDK " + android.os.Build.VERSION.SDK_INT + ", ABI " + abi + ")\n"
-                + "Resolution: " + (fullRes ? "Full native" : ("max " + CabinActivity.RENDER_MAX + "px")) + "\n"
-                + "Vulkan Driver Config: " + customDrivers.getMode() + " | Custom: " + customInfo + "\n"
+                + "Resolution: " + (fullRes ? "Full native" : ("max " + CabinActivity.RENDER_MAX + "px"))
+                + " | Gyro: " + gyro + "(" + gyroSens + "%)\n"
+                + "Vulkan Driver Config: " + customDrivers.getMode() + " | DD-Turnip: " + ddInfo + " | Custom: " + customInfo + "\n"
                 + "Vulkan Driver Last Active: " + lastNative + "\n"
+                + "Game Dir: " + gameDir(this).getAbsolutePath() + "\n"
                 + "================================\n";
     }
 
@@ -171,22 +288,13 @@ public class Launcher extends Activity {
         }
     }
 
-    private static String readLogTail100(File f) {
-        if (!f.isFile()) return "(no log yet)\n";
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
-            long len = raf.length();
-            int cap = (int) Math.min(len, 32768L);
-            raf.seek(len - cap);
-            byte[] buf = new byte[cap];
-            raf.readFully(buf);
-            String[] lines = new String(buf, java.nio.charset.StandardCharsets.UTF_8).split("\n");
-            int start = Math.max(0, lines.length - 100);
-            StringBuilder sb = new StringBuilder();
-            for (int i = start; i < lines.length; i++) sb.append(lines[i]).append('\n');
-            return sb.toString();
-        } catch (Exception e) {
-            return "Log read error: " + e.getMessage() + "\n";
-        }
+    private boolean checkBootFallbackNotice() {
+        File fb = new File(userDir(this), ".vk_boot_fallback");
+        if (!fb.isFile()) return false;
+        String skipped = readSmallFile(fb, "Vulkan driver").trim();
+        fb.delete();
+        status.setText(getString(R.string.drv_boot_fallback, skipped.isEmpty() ? "Vulkan driver" : skipped));
+        return true;
     }
 
     @Override protected void onCreate(Bundle b) {
@@ -198,37 +306,54 @@ public class Launcher extends Activity {
         }
         importDir(this).mkdirs();
         userDir(this).mkdirs();
-        customDrivers = new CustomDriverManager(this, getSharedPreferences(PREFS, MODE_PRIVATE));
+        customDrivers = new CustomDriverManager(this, prefs());
+
+        int bgColor = Color.rgb(18, 24, 20);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(32), dp(28), dp(32), dp(28));
-        col.setBackgroundColor(Color.rgb(18, 24, 20));
+        final int padH = dp(24), padV = dp(16);
+        col.setPadding(padH, padV, padH, padV);
+        col.setBackgroundColor(bgColor);
 
+        /* Top hero: on wide/landscape displays place title + status + Play/Import on the left
+         * and the trimmed transparent Plum Productions logo (>= 185 dp tall so the embedded
+         * https://github.com/zwaetschge URL is clearly legible) on the right; stack on portrait. */
+        boolean wide = getResources().getConfiguration().screenWidthDp >= 560;
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        hero.setPadding(0, 0, 0, dp(6));
+
+        LinearLayout heroLeft = new LinearLayout(this);
+        heroLeft.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
         title.setText(R.string.app_name);
         title.setTextColor(Color.rgb(232, 184, 109));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        col.addView(title);
+        heroLeft.addView(title);
+
         TextView sub = new TextView(this);
         sub.setText(getString(BuildConfig.LAZY_JIT ? R.string.subtitle_lazy : R.string.subtitle_aot, BuildConfig.VERSION_NAME));
         sub.setTextColor(Color.rgb(168, 184, 172));
-        sub.setPadding(0, 0, 0, dp(20));
-        col.addView(sub);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        heroLeft.addView(sub);
 
         status = new TextView(this);
         status.setTextColor(Color.rgb(232, 238, 232));
-        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        status.setPadding(0, 0, 0, dp(12));
-        col.addView(status);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        status.setPadding(0, dp(6), 0, dp(6));
+        heroLeft.addView(status);
+
         bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
         bar.setVisibility(View.GONE);
-        col.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(14)));
+        heroLeft.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(12)));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(12), 0, 0);
+        row.setBaselineAligned(false);
+        row.setPadding(0, dp(4), 0, 0);
         play = new Button(this);
         play.setText(R.string.btn_play);
         play.setOnClickListener(v -> startGame());
@@ -238,46 +363,102 @@ public class Launcher extends Activity {
         packBtn = new Button(this);
         packBtn.setText(R.string.btn_import_pack);
         packBtn.setOnClickListener(v -> pickPack());
-        LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        row.addView(play, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
-        row.addView(importBtn, wp);
-        row.addView(packBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        col.addView(row);
+        row.addView(play, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.9f));
+        row.addView(importBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f));
+        row.addView(packBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f));
+        heroLeft.addView(row);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.plum_productions_logo);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logo.setContentDescription(getString(R.string.plum_logo_desc));
+        logo.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(PLUM_GITHUB_URL)));
+            } catch (Exception ignored) { }
+        });
+
+        if (wide) {
+            hero.addView(heroLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(186));
+            llp.leftMargin = dp(16);
+            hero.addView(logo, llp);
+        } else {
+            hero.addView(heroLeft, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(180));
+            llp.gravity = Gravity.CENTER_HORIZONTAL;
+            llp.topMargin = dp(10);
+            hero.addView(logo, llp);
+        }
+        col.addView(hero);
 
         CheckBox fullRes = new CheckBox(this);
         fullRes.setText(getString(R.string.cb_full_res, CabinActivity.RENDER_MAX));
         fullRes.setTextColor(Color.rgb(232, 238, 232));
-        fullRes.setPadding(dp(4), dp(12), 0, 0);
-        fullRes.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_FULL_RES, false));
+        fullRes.setPadding(dp(4), dp(8), 0, 0);
+        fullRes.setChecked(prefs().getBoolean(PREF_FULL_RES, false));
         fullRes.setOnCheckedChangeListener((v, on) ->
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_FULL_RES, on).apply());
+                prefs().edit().putBoolean(PREF_FULL_RES, on).apply());
         col.addView(fullRes);
+
+        if (hasGyroscope()) {
+            LinearLayout gyroRow = new LinearLayout(this);
+            gyroRow.setOrientation(LinearLayout.HORIZONTAL);
+            gyroRow.setBaselineAligned(false);
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            glp.topMargin = dp(6);
+            gyroBtn = new Button(this);
+            gyroBtn.setOnClickListener(v -> {
+                String cur = prefs().getString(PREF_GYRO_MODE, "off");
+                String next = "off".equals(cur) ? "aim" : ("aim".equals(cur) ? "always" : "off");
+                prefs().edit().putString(PREF_GYRO_MODE, next).apply();
+                updateGyroControls();
+            });
+            gyroSensBtn = new Button(this);
+            gyroSensBtn.setOnClickListener(v -> {
+                int cur = prefs().getInt(PREF_GYRO_SENS, 100);
+                int idx = 1;
+                for (int i = 0; i < GYRO_SENS_CHOICES.length; i++) if (GYRO_SENS_CHOICES[i] == cur) idx = i;
+                prefs().edit().putInt(PREF_GYRO_SENS, GYRO_SENS_CHOICES[(idx + 1) % GYRO_SENS_CHOICES.length]).apply();
+                updateGyroControls();
+            });
+            gyroRow.addView(gyroBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f));
+            gyroRow.addView(gyroSensBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f));
+            col.addView(gyroRow, glp);
+            updateGyroControls();
+        }
 
         LinearLayout drvRow = new LinearLayout(this);
         drvRow.setOrientation(LinearLayout.HORIZONTAL);
+        drvRow.setBaselineAligned(false);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.topMargin = dp(8);
+        dlp.topMargin = dp(6);
         driverBtn = new Button(this);
         driverBtn.setOnClickListener(v -> cycleDriverMode());
+        downloadDdBtn = new Button(this);
+        downloadDdBtn.setOnClickListener(v -> downloadDroidDeckTurnip());
         importDrvBtn = new Button(this);
         importDrvBtn.setText(R.string.btn_import_driver);
         importDrvBtn.setOnClickListener(v -> pickCustomDriver());
         removeDrvBtn = new Button(this);
         removeDrvBtn.setOnClickListener(v -> {
-            customDrivers.remove();
+            customDrivers.removeCustom();
             updateDriverControls();
             status.setText(R.string.drv_removed);
         });
-        drvRow.addView(driverBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        drvRow.addView(importDrvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        drvRow.addView(removeDrvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        drvRow.addView(driverBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.25f));
+        drvRow.addView(downloadDdBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f));
+        drvRow.addView(importDrvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f));
+        drvRow.addView(removeDrvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.85f));
         col.addView(drvRow, dlp);
         updateDriverControls();
 
         LinearLayout utilRow = new LinearLayout(this);
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ulp.topMargin = dp(8);
+        utilRow.setBaselineAligned(false);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ulp.topMargin = dp(6);
         if (BuildConfig.LAZY_JIT) {
             clearJitBtn = new Button(this);
             clearJitBtn.setOnClickListener(v -> {
@@ -285,27 +466,23 @@ public class Launcher extends Activity {
                 updateJitCacheButton();
                 status.setText(R.string.status_jit_cache_cleared);
             });
-            utilRow.addView(clearJitBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            utilRow.addView(clearJitBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.1f));
             updateJitCacheButton();
         }
         copyLogBtn = new Button(this);
         copyLogBtn.setText(R.string.btn_copy_log);
         copyLogBtn.setOnClickListener(v -> copyDiagnosticLog());
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        if (BuildConfig.LAZY_JIT) clp.leftMargin = dp(8);
-        utilRow.addView(copyLogBtn, clp);
+        utilRow.addView(copyLogBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f));
         exportLogBtn = new Button(this);
         exportLogBtn.setText(R.string.btn_export_log);
         exportLogBtn.setOnClickListener(v -> exportDiagnosticLog());
-        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        elp.leftMargin = dp(8);
-        utilRow.addView(exportLogBtn, elp);
+        utilRow.addView(exportLogBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f));
         col.addView(utilRow, ulp);
 
         TextView help = new TextView(this);
         help.setTextColor(Color.rgb(156, 172, 160));
-        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        help.setPadding(0, dp(20), 0, 0);
+        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        help.setPadding(0, dp(14), 0, 0);
         help.setText(getString(R.string.help_text,
                 importDir(this).getAbsolutePath(),
                 obbDir(this) != null ? obbDir(this).getAbsolutePath() : "Android/obb/ch.plum.cabinfactory",
@@ -314,8 +491,16 @@ public class Launcher extends Activity {
 
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
-        sv.setBackgroundColor(Color.rgb(18, 24, 20));
+        sv.setBackgroundColor(bgColor);
         sv.addView(col);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            sv.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets sys = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                col.setPadding(padH + sys.left, padV + sys.top, padH + sys.right, padV + sys.bottom);
+                return insets;
+            });
+        }
         setContentView(sv);
         refresh();
     }
@@ -324,17 +509,26 @@ public class Launcher extends Activity {
         super.onResume();
         updateJitCacheButton();
         updateDriverControls();
-        if (play != null && importer == null) refresh();
+        updateGyroControls();
+        boolean showedFallback = checkBootFallbackNotice();
+        if (play != null && importer == null && !showedFallback) refresh();
     }
 
     private void refresh() {
-        boolean ok = GameImporter.installed(gameDir(this));
+        File gdir = gameDir(this);
+        boolean ok = GameImporter.installed(gdir);
         File pack = ok ? null : GameImporter.findPack(obbDir(this), GameImporter.HUB_FALLBACK);
         if (pack != null && importer == null) { unpack(pack, pack::delete); return; }
         play.setEnabled(ok);
         if (ok) {
-            String src = getString(gameDir(this).equals(importDir(this))
-                    ? R.string.status_source_imported : R.string.status_source_hub);
+            String src;
+            if (gdir.equals(importDir(this))) {
+                src = getString(R.string.status_source_imported);
+            } else if (obbDir(this) != null && gdir.equals(obbDir(this))) {
+                src = getString(R.string.status_source_hub);
+            } else {
+                src = getString(R.string.status_source_sdcard);
+            }
             status.setText(getString(R.string.status_data_found, src));
         } else {
             status.setText(R.string.status_no_data);
@@ -346,7 +540,8 @@ public class Launcher extends Activity {
         importBtn.setEnabled(false);
         packBtn.setEnabled(false);
         bar.setVisibility(View.VISIBLE);
-        importer = new GameImporter(this, obbDir(this), (file, done, total, bps) -> ui.post(() -> {
+        File target = bestImportDir(this);
+        importer = new GameImporter(this, target, (file, done, total, bps) -> ui.post(() -> {
             bar.setProgress(total > 0 ? (int) (done * 1000 / total) : 0);
             String rate = bps > 0 ? String.format(Locale.ROOT, " (%.0f MB/s)", bps / 1e6) : "";
             status.setText(getString(R.string.progress_extracting, file, done / 1e9, total / 1e9, rate));
@@ -446,7 +641,7 @@ public class Launcher extends Activity {
         importBtn.setEnabled(false);
         packBtn.setEnabled(false);
         bar.setVisibility(View.VISIBLE);
-        importer = new GameImporter(this, importDir(this), (file, done, total, bps) -> ui.post(() -> {
+        importer = new GameImporter(this, bestImportDir(this), (file, done, total, bps) -> ui.post(() -> {
             bar.setProgress(total > 0 ? (int) (done * 1000 / total) : 0);
             String rate = bps > 0 ? String.format(Locale.ROOT, " (%.0f MB/s)", bps / 1e6) : "";
             status.setText(getString(R.string.progress_copying, file, done / 1e9, total / 1e9, rate));

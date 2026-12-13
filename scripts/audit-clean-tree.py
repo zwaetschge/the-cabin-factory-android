@@ -38,6 +38,7 @@ SKIP_FILES = {Path("tools/local.env"), Path("android/local.properties"), Path("A
 # Explicitly allowlisted project-owned icons & curated README screenshots.
 ALLOWED_MEDIA_PATTERNS = (
     re.compile(r"^android/app/src/main/res/mipmap-[a-z0-9-]+/ic_launcher[a-z0-9_]*\.png$"),
+    re.compile(r"^android/app/src/main/res/drawable-nodpi/plum_productions_logo\.png$"),
     re.compile(r"^docs/icon[a-z0-9_]*\.png$"),
     re.compile(r"^docs/(shot|screen)_[a-z0-9_]+\.(jpg|png)$"),
 )

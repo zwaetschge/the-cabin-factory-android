@@ -546,6 +546,9 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (paused), and keeps the frame latency waitable object counting when DXVK skips a present
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
+#ifdef __ANDROID__
+extern "C" void hp_vk_mark_boot_ok(void);
+#endif
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
 static std::atomic<uint32_t> g_st_gp_n{0}, g_st_cp_n{0}, g_st_sp_n{0};
 static std::atomic<uint64_t> g_st_gp_us{0}, g_st_cp_us{0}, g_st_sp_us{0};
@@ -585,6 +588,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     static unsigned long n, bad;
     n++;
     __atomic_store_n(&g_frame, n, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+    if (n == 1) hp_vk_mark_boot_ok();
+#endif
     if (st && !(flags & DXGI_PRESENT_TEST)) {
         static uint64_t prev_t = 0;
         static float dts[150];

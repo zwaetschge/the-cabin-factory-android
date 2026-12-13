@@ -90,7 +90,17 @@ if [ "$LAZY" = "1" ]; then
 else
   OUT="out/TheCabinFactory-Android-AOT-$VER.apk"
 fi
-cp android/app/build/outputs/apk/release/app-release.apk "$OUT"
+BT=$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n1)
+ALN="$OUT.aligned"
+"$BT/zipalign" -f -P 16 4 android/app/build/outputs/apk/release/app-release.apk "$ALN"
+"$BT/apksigner" sign \
+  --ks "$CABINFACTORY_KEYSTORE" --ks-key-alias "$CABINFACTORY_KEY_ALIAS" \
+  --ks-pass "pass:$CABINFACTORY_KEYSTORE_PASSWORD" --key-pass "pass:$CABINFACTORY_KEY_PASSWORD" \
+  --min-sdk-version 24 --v1-signing-enabled false --v2-signing-enabled true \
+  --v3-signing-enabled true --v4-signing-enabled false --out "$OUT" "$ALN"
+rm -f "$ALN"
+"$BT/zipalign" -c -P 16 4 "$OUT"
+"$BT/apksigner" verify --print-certs "$OUT"
 (cd out && sha256sum "$(basename "$OUT")" > SHA256SUMS.txt)
 ls -lh "$OUT"
 cat out/SHA256SUMS.txt

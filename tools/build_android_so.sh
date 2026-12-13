@@ -16,7 +16,7 @@ fi
 mkdir -p "$BD"
 $CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$SDK/cmake/3.31.6/bin/ninja" \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
-  -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DW64_LAZY_JIT=ON "$AOT_ARG" > "$BD.cmake.log" 2>&1 || { tail -30 "$BD.cmake.log"; exit 1; }
+  -DANDROID_STL=c++_static -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON -DCMAKE_BUILD_TYPE=Release -DW64_LAZY_JIT=ON "$AOT_ARG" > "$BD.cmake.log" 2>&1 || { tail -30 "$BD.cmake.log"; exit 1; }
 if [ $# -gt 0 ]; then "$SDK/cmake/3.31.6/bin/ninja" -C "$BD" -j"${JOBS:-14}" "$@"; exit $?; fi
 "$SDK/cmake/3.31.6/bin/ninja" -C "$BD" -j"${JOBS:-14}"
 J="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
@@ -31,4 +31,5 @@ if [ -d "$BD/adrenotools" ]; then
     [ -n "$SRC" ] && "$S" --strip-unneeded -o "$J/$h" "$SRC"
   done
 fi
+rm -f "$J/libvulkan_turnip.so"
 ls -lh "$J"

@@ -21,8 +21,9 @@ Ein unabhängiger Clean-Room-**Dual-Mode-Port** (**vorgefertigte Clean-Room-Lazy
 - **Versionsagnostisch (Steam & DRM-frei):** Funktioniert sowohl mit der Steam-Version (transparentes SteamStub-3.1-OEP-Restore rein im Arbeitsspeicher ohne Änderung der Originaldateien) als auch mit DRM-freien PC-Kopien.
 - **Direct3D 11 → Vulkan (Mobil-optimiertes Lumen GI & TAA auf Adreno):** Nutzt die vorgekochten `PCD3D_SM5`-Shader der Unreal Engine 5.4 über DXVK Native 1.9.2b (`-d3d11 -nosplash`), inkl. Fence-basiertem `DxvkGpuEvent`, opakem Swapchain-Alpha (`o_color.a = 1.0f`), automatischem TAA (`r.AntiAliasingMethod=2`) gegen den Adreno-TSR-Stall, statischen MetaHuman-Groom-Haaren (`r.HairStrands.Simulation=0`) sowie einem mobil-optimierten Lumen-High- & 1-Ray-VSM-Profil (`Scalability.ini` / `Engine.ini`) für hohe FPS und geringere GPU-Last.
 - **Ruckelfreies natives Audio:** Jitter-armer XAudio2.9-Software-Stereo-Mixer (256-Frame-Quantum, Condvar-Wakeup, 64-Buffer-Queue, `WAVEFORMATEXTENSIBLE`-Float-Unterstützung, `IXAudio2VoiceCallback::OnBufferEnd`-Streaming) über SDL3/AAudio (`0` Underruns).
-- **Steuerung:** Native XInput-Gamepad-Unterstützung, automatisch ausblendendes Touch-Overlay (`PadView`), Kamera-Steuerung per Wischgeste, Tippen für Menüs sowie USB-/Bluetooth-Tastatur.
-- **Zweisprachiger Launcher (DE/EN):** Folgt automatisch der Android-Systemsprache (Deutsch `values-de`, Englisch Standard).
+- **Steuerung:** Native XInput-Gamepad-Unterstützung, automatisch ausblendendes Touch-Overlay (`PadView`), optionales **Gyro-Zielen** (`Aus | Beim Zielen (L2/LT) | Immer an`, Empfindlichkeit `50%–200%`), Kamera-Steuerung per Wischgeste, Tippen für Menüs sowie USB-/Bluetooth-Tastatur.
+- **Vulkan-Treiber-Manager (On-Demand `DD-Turnip-Emu` & Eigene Treiber):** 1-Tap-Downloader/Updater mit SHA-256-Prüfung für `Droid-Deck/Drivers` (`DD-Turnip-Emu`), Import eigener Adrenotools-`.zip`/`.so`-Treiber per SAF, `Auto | Turnip | System | Eigener`, Pre-Flight-Prüfung (`minApi`/Page-Size) sowie `.vk_boot_pending`-Absturzschutz.
+- **Zweisprachiger Launcher (DE/EN):** Folgt automatisch der Android-Systemsprache (Deutsch `values-de`, Englisch Standard), inkl. SD-Karten-Erkennung (`getExternalFilesDirs`), 1-Tap-Protokoll kopieren und Log-Export für GitHub (SAF).
 
 ---
 
@@ -54,7 +55,7 @@ Ein unabhängiger Clean-Room-**Dual-Mode-Port** (**vorgefertigte Clean-Room-Lazy
 
 ## Installation
 
-1. `TheCabinFactory-Android-Lazy-0.1.3.apk` aus den [Releases](../../releases) herunterladen und installieren.
+1. `TheCabinFactory-Android-Lazy-0.1.4.apk` aus den [Releases](../../releases) herunterladen und installieren.
 2. **The Cabin Factory** öffnen und die eigene PC-Kopie auf einem von drei Wegen importieren:
    - **Ordner wählen:** PC-Spielordner direkt per Android-Ordnerauswahl importieren.
    - **Datenpaket (ZIP) wählen:** Ein ZIP-/ZIP64-Archiv des Spielordners öffnen (oder in `Android/obb/ch.plum.cabinfactory/` ablegen für automatisches Entpacken).

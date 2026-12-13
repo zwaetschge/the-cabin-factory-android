@@ -465,6 +465,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             fputs(
                 "d3d11.disableMsaa = True\n"
                 "d3d11.relaxedBarriers = True\n"
+                "d3d11.floatControls = False\n"
                 "d3d11.constantBufferRangeCheck = False\n", cf);
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
@@ -476,9 +477,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     setenv("W64_LOGFILE", logp, 0);
     {
         const char *cache_dir = getenv("HP_CACHE_DIR");
-        char vk_tmp[1200];
+        char vk_tmp[1200], boot_m[1200], fb_m[1200];
         snprintf(vk_tmp, sizeof vk_tmp, "%s/vk_tmp", (cache_dir && *cache_dir) ? cache_dir : w64_userdir);
         mkdir(vk_tmp, 0777);
+        snprintf(boot_m, sizeof boot_m, "%s/.vk_boot_pending", w64_userdir);
+        snprintf(fb_m, sizeof fb_m, "%s/.vk_boot_fallback", w64_userdir);
+        setenv("HP_VK_BOOT_MARKER", boot_m, 1);
+        setenv("HP_VK_FALLBACK_MARKER", fb_m, 1);
         hp_load_custom_vulkan_driver(vk_tmp);
         const char *vks = hp_vk_driver_summary();
         w64_log("[vulkan] %s", vks ? vks : "unknown");

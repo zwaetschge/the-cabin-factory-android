@@ -9,14 +9,14 @@ android {
         applicationId = "ch.plum.cabinfactory"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
+        versionCode = 6
         versionName = "0.1.4"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("CABINFACTORY_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
     }
     buildFeatures { buildConfig = true }
-    packaging { jniLibs { useLegacyPackaging = true } }
+    packaging { jniLibs { useLegacyPackaging = false } }
     val ks = System.getenv("CABINFACTORY_KEYSTORE")
     signingConfigs {
         if (ks != null) create("own") {

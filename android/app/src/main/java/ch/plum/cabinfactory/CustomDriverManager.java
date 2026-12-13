@@ -5,8 +5,12 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.provider.OpenableColumns;
+import android.system.Os;
+import android.system.OsConstants;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -14,7 +18,11 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -22,15 +30,35 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * Imports and manages a user-supplied custom Vulkan driver (Adrenotools .zip with meta.json
- * or standalone arm64-v8a .so) in app-private storage (getFilesDir()/drivers/).
+ * Manages two Vulkan driver slots in app-private storage (getFilesDir()/drivers/):
+ *  1. On-demand Droid-Deck/Drivers DD-Turnip-Emu (files/drivers/dd-turnip-<ver>/), downloaded
+ *     with SHA-256 verification and preserving meta.json, NOTICE, and LICENSES/.
+ *  2. User-imported custom Adrenotools .zip or standalone arm64-v8a .so (files/drivers/custom/).
+ * Performs pre-flight ELF64 AArch64, meta.json minApi, and PT_LOAD page-size alignment checks.
  */
 final class CustomDriverManager {
     static final String PREF_DRIVER = "vk_driver";
-    static final String PREF_NAME = "vk_custom_name";
-    static final String PREF_LIB  = "vk_custom_lib";
-    static final String PREF_DIR  = "vk_custom_dir";
+    static final String PREF_NAME   = "vk_custom_name";
+    static final String PREF_LIB    = "vk_custom_lib";
+    static final String PREF_DIR    = "vk_custom_dir";
+
+    static final String PREF_DD_VER  = "vk_dd_ver";
+    static final String PREF_DD_NAME = "vk_dd_name";
+    static final String PREF_DD_DESC = "vk_dd_desc";
+    static final String PREF_DD_LIB  = "vk_dd_lib";
+    static final String PREF_DD_DIR  = "vk_dd_dir";
+
     private static final long MAX_IMPORT_BYTES = 64L * 1024L * 1024L;
+    private static final String DD_LATEST_API = "https://api.github.com/repos/Droid-Deck/Drivers/releases/latest";
+    private static final String DD_FALLBACK_VER = "v1.5.0";
+    private static final String DD_FALLBACK_ZIP =
+            "https://github.com/Droid-Deck/Drivers/releases/download/DD-Turnip-v1.5.0/DD-Turnip-Emu-v1.5.0.zip";
+    private static final String DD_FALLBACK_SHA =
+            "https://github.com/Droid-Deck/Drivers/releases/download/DD-Turnip-v1.5.0/DD-Turnip-Emu-v1.5.0.zip.sha256";
+
+    interface ProgressCallback {
+        void onProgress(String message, int percent);
+    }
 
     static final class Result {
         final boolean ok;
@@ -53,13 +81,12 @@ final class CustomDriverManager {
         this.prefs = prefs;
     }
 
-    File driversDir() {
+    File driversRootDir() {
         return new File(ctx.getFilesDir(), "drivers");
     }
 
-    boolean hasBundledTurnip() {
-        String libDir = ctx.getApplicationInfo().nativeLibraryDir;
-        return libDir != null && new File(libDir, "libvulkan_turnip.so").isFile();
+    File customDriversDir() {
+        return new File(driversRootDir(), "custom");
     }
 
     String getMode() {
@@ -68,7 +95,40 @@ final class CustomDriverManager {
 
     void setMode(String mode) {
         prefs.edit().putString(PREF_DRIVER, mode).apply();
+        clearBootPendingMarker();
     }
+
+    /* ---- On-demand Droid-Deck/Drivers DD-Turnip-Emu slot ---- */
+
+    boolean hasDdTurnip() {
+        String lib = prefs.getString(PREF_DD_LIB, "");
+        String dir = prefs.getString(PREF_DD_DIR, "");
+        return !lib.isEmpty() && !dir.isEmpty() && new File(dir, lib).isFile();
+    }
+
+    String getDdVersion() {
+        return hasDdTurnip() ? prefs.getString(PREF_DD_VER, "") : "";
+    }
+
+    String getDdName() {
+        if (!hasDdTurnip()) return "";
+        String n = prefs.getString(PREF_DD_NAME, "");
+        return !n.isEmpty() ? n : "DD-Turnip-Emu";
+    }
+
+    String getDdDescription() {
+        return hasDdTurnip() ? prefs.getString(PREF_DD_DESC, "") : "";
+    }
+
+    String getDdDir() {
+        return hasDdTurnip() ? prefs.getString(PREF_DD_DIR, "") : "";
+    }
+
+    String getDdLib() {
+        return hasDdTurnip() ? prefs.getString(PREF_DD_LIB, "") : "";
+    }
+
+    /* ---- User-imported Custom driver slot ---- */
 
     boolean hasInstalled() {
         String lib = prefs.getString(PREF_LIB, "");
@@ -95,8 +155,20 @@ final class CustomDriverManager {
         return new File(getDir(), getLib()).getAbsolutePath();
     }
 
-    void remove() {
-        deleteRecursive(driversDir());
+    void removeCustom() {
+        String oldDir = prefs.getString(PREF_DIR, "");
+        deleteRecursive(customDriversDir());
+        if (!oldDir.isEmpty()) {
+            File f = new File(oldDir);
+            if (f.equals(driversRootDir())) {
+                File[] list = f.listFiles();
+                if (list != null) {
+                    for (File c : list) {
+                        if (!c.getName().startsWith("dd-turnip-")) deleteRecursive(c);
+                    }
+                }
+            }
+        }
         SharedPreferences.Editor ed = prefs.edit()
                 .remove(PREF_NAME)
                 .remove(PREF_LIB)
@@ -105,6 +177,137 @@ final class CustomDriverManager {
             ed.putString(PREF_DRIVER, "auto");
         }
         ed.apply();
+        clearBootPendingMarker();
+    }
+
+    void clearBootPendingMarker() {
+        try {
+            File ext = ctx.getExternalFilesDir(null);
+            if (ext != null) {
+                File m = new File(new File(ext, "user"), ".vk_boot_pending");
+                if (m.exists()) m.delete();
+            }
+        } catch (Exception ignored) { }
+    }
+
+    /** Downloads latest DD-Turnip-Emu .zip + .sha256 from Droid-Deck/Drivers, verifies digest, and installs. */
+    Result downloadLatestDroidDeckTurnip(ProgressCallback cb) {
+        File tmpZip = new File(ctx.getCacheDir(), "dd_turnip_dl.zip");
+        File stageDir = new File(ctx.getFilesDir(), "drivers_dd_staging");
+        try {
+            if (cb != null) cb.onProgress(ctx.getString(R.string.drv_downloading), 0);
+            String zipUrl = null;
+            String shaUrl = null;
+            String assetName = null;
+            String versionTag = null;
+
+            try {
+                String json = httpGetText(DD_LATEST_API, 15000);
+                JSONObject rel = new JSONObject(json);
+                String tagName = rel.optString("tag_name", "").trim();
+                JSONArray assets = rel.optJSONArray("assets");
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.getJSONObject(i);
+                        String n = a.optString("name", "");
+                        String u = a.optString("browser_download_url", "");
+                        if (n.startsWith("DD-Turnip-Emu-") && n.endsWith(".zip")) {
+                            assetName = n;
+                            zipUrl = u;
+                        } else if (n.startsWith("DD-Turnip-Emu-") && n.endsWith(".zip.sha256")) {
+                            shaUrl = u;
+                        }
+                    }
+                }
+                if (zipUrl != null && !tagName.isEmpty()) {
+                    versionTag = tagName.replace("DD-Turnip-", "");
+                    if (!versionTag.startsWith("v")) versionTag = "v" + versionTag;
+                }
+            } catch (Exception ignored) {
+                /* Fall back to pinned known-good release URL on API rate limits or transient errors. */
+            }
+
+            if (zipUrl == null) {
+                zipUrl = DD_FALLBACK_ZIP;
+                shaUrl = DD_FALLBACK_SHA;
+                assetName = "DD-Turnip-Emu-" + DD_FALLBACK_VER + ".zip";
+                versionTag = DD_FALLBACK_VER;
+            }
+            if (versionTag == null || versionTag.isEmpty()) {
+                versionTag = extractVersionFromName(assetName);
+            }
+            if (shaUrl == null) {
+                shaUrl = zipUrl + ".sha256";
+            }
+
+            String expectedSha = null;
+            try {
+                String shaTxt = httpGetText(shaUrl, 15000);
+                expectedSha = parseSha256Token(shaTxt);
+            } catch (Exception ignored) { }
+
+            String actualSha = httpDownloadFile(zipUrl, tmpZip, assetName, cb);
+            if (expectedSha != null && !expectedSha.equalsIgnoreCase(actualSha)) {
+                return new Result(false, "", "", ctx.getString(R.string.drv_err_sha256));
+            }
+
+            if (cb != null) cb.onProgress(ctx.getString(R.string.drv_verifying, assetName), 95);
+            deleteRecursive(stageDir);
+            if (!stageDir.mkdirs()) {
+                return new Result(false, "", "", ctx.getString(R.string.drv_err_read, "mkdir staging"));
+            }
+
+            ExtractedPackage pkg = extractDriverZip(tmpZip, stageDir, assetName);
+            if (!pkg.ok) {
+                return new Result(false, "", "", pkg.error);
+            }
+
+            String cleanVer = sanitizeDirToken(pkg.version != null && !pkg.version.isEmpty() ? pkg.version : versionTag);
+            File root = driversRootDir();
+            root.mkdirs();
+            File dstDir = new File(root, "dd-turnip-" + cleanVer);
+            deleteRecursive(dstDir);
+            if (!stageDir.renameTo(dstDir)) {
+                copyDirRecursive(stageDir, dstDir);
+                deleteRecursive(stageDir);
+            }
+
+            File[] siblings = root.listFiles();
+            if (siblings != null) {
+                for (File f : siblings) {
+                    if (f.isDirectory() && f.getName().startsWith("dd-turnip-") && !f.equals(dstDir)) {
+                        deleteRecursive(f);
+                    }
+                }
+            }
+
+            File finalTarget = new File(dstDir, pkg.targetRelPath);
+            String finalDir = finalTarget.getParentFile() != null
+                    ? finalTarget.getParentFile().getAbsolutePath()
+                    : dstDir.getAbsolutePath();
+            String finalLib = finalTarget.getName();
+            String verShort = versionTag != null && !versionTag.isEmpty() ? versionTag : cleanVer;
+            String desc = (pkg.description != null && !pkg.description.isEmpty())
+                    ? pkg.description
+                    : (pkg.driverVersion != null ? pkg.driverVersion : verShort);
+
+            prefs.edit()
+                    .putString(PREF_DD_VER, verShort)
+                    .putString(PREF_DD_NAME, pkg.driverName)
+                    .putString(PREF_DD_DESC, desc)
+                    .putString(PREF_DD_DIR, finalDir)
+                    .putString(PREF_DD_LIB, finalLib)
+                    .apply();
+            clearBootPendingMarker();
+
+            return new Result(true, pkg.driverName, finalTarget.getAbsolutePath(),
+                    ctx.getString(R.string.drv_dd_installed, pkg.driverName, desc));
+        } catch (Exception e) {
+            return new Result(false, "", "", ctx.getString(R.string.drv_err_network, String.valueOf(e.getMessage())));
+        } finally {
+            if (tmpZip.exists()) tmpZip.delete();
+            if (stageDir.exists()) deleteRecursive(stageDir);
+        }
     }
 
     Result importUri(Uri uri) {
@@ -154,68 +357,16 @@ final class CustomDriverManager {
             boolean isElf = (head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F');
 
             if (isZip) {
-                String metaName = null;
-                String metaLib = null;
-                List<String> extractedSos = new ArrayList<>();
-                String stageCanon = stageDir.getCanonicalPath() + File.separator;
-
-                try (ZipInputStream zis = new ZipInputStream(new FileInputStream(tmpFile))) {
-                    ZipEntry e;
-                    byte[] buf = new byte[32768];
-                    while ((e = zis.getNextEntry()) != null) {
-                        if (e.isDirectory()) continue;
-                        String rawName = e.getName().replace('\\', '/');
-                        while (rawName.startsWith("/")) rawName = rawName.substring(1);
-                        if (rawName.isEmpty() || rawName.contains("..")) continue;
-                        String base = rawName.contains("/") ? rawName.substring(rawName.lastIndexOf('/') + 1) : rawName;
-                        if (base.equalsIgnoreCase("meta.json")) {
-                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                            int n;
-                            while ((n = zis.read(buf)) > 0 && baos.size() < 65536) baos.write(buf, 0, n);
-                            try {
-                                JSONObject j = new JSONObject(new String(baos.toByteArray(), StandardCharsets.UTF_8));
-                                if (j.has("name")) metaName = j.optString("name", "").trim();
-                                if (j.has("libraryName")) metaLib = j.optString("libraryName", "").trim();
-                            } catch (Exception ignored) { }
-                        } else if (base.toLowerCase(Locale.ROOT).endsWith(".so")) {
-                            File outFile = new File(stageDir, rawName);
-                            String outCanon = outFile.getCanonicalPath();
-                            if (!outCanon.startsWith(stageCanon)) continue;
-                            File parent = outFile.getParentFile();
-                            if (parent != null) parent.mkdirs();
-                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                                int n;
-                                long entryBytes = 0;
-                                while ((n = zis.read(buf)) > 0) {
-                                    entryBytes += n;
-                                    if (entryBytes > MAX_IMPORT_BYTES) {
-                                        return new Result(false, "", "", ctx.getString(R.string.drv_err_too_large));
-                                    }
-                                    fos.write(buf, 0, n);
-                                }
-                            }
-                            outFile.setReadable(true, false);
-                            extractedSos.add(rawName);
-                        }
-                    }
+                ExtractedPackage pkg = extractDriverZip(tmpFile, stageDir, displayName);
+                if (!pkg.ok) {
+                    return new Result(false, "", "", pkg.error);
                 }
-
-                if (extractedSos.isEmpty()) {
-                    return new Result(false, "", "", ctx.getString(R.string.drv_err_no_so));
-                }
-
-                targetRelPath = pickTargetSo(extractedSos, metaLib);
-                if (targetRelPath == null) {
-                    return new Result(false, "", "", ctx.getString(R.string.drv_err_missing_lib, metaLib != null ? metaLib : "*.so"));
-                }
-                File targetFile = new File(stageDir, targetRelPath);
-                if (!isElf64Aarch64(targetFile)) {
-                    return new Result(false, "", "", ctx.getString(R.string.drv_err_not_arm64));
-                }
-                driverName = (metaName != null && !metaName.isEmpty()) ? metaName : stripExt(displayName);
+                driverName = pkg.driverName;
+                targetRelPath = pkg.targetRelPath;
             } else if (isElf) {
-                if (!isElf64Aarch64(tmpFile)) {
-                    return new Result(false, "", "", ctx.getString(R.string.drv_err_not_arm64));
+                String elfErr = validateElfFile(tmpFile);
+                if (elfErr != null) {
+                    return new Result(false, "", "", elfErr);
                 }
                 String soName = displayName.toLowerCase(Locale.ROOT).endsWith(".so") ? displayName : (displayName + ".so");
                 File outFile = new File(stageDir, soName);
@@ -227,7 +378,9 @@ final class CustomDriverManager {
                 return new Result(false, "", "", ctx.getString(R.string.drv_err_invalid));
             }
 
-            File dstDir = driversDir();
+            File root = driversRootDir();
+            root.mkdirs();
+            File dstDir = customDriversDir();
             deleteRecursive(dstDir);
             if (!stageDir.renameTo(dstDir)) {
                 copyDirRecursive(stageDir, dstDir);
@@ -246,6 +399,7 @@ final class CustomDriverManager {
                     .putString(PREF_LIB, finalLib)
                     .putString(PREF_DRIVER, "custom")
                     .apply();
+            clearBootPendingMarker();
 
             return new Result(true, driverName, finalTarget.getAbsolutePath(),
                     ctx.getString(R.string.drv_imported, driverName));
@@ -255,6 +409,268 @@ final class CustomDriverManager {
             if (tmpFile.exists()) tmpFile.delete();
             if (stageDir.exists()) deleteRecursive(stageDir);
         }
+    }
+
+    private static final class ExtractedPackage {
+        boolean ok;
+        String error;
+        String driverName;
+        String driverVersion;
+        String description;
+        String version;
+        String targetRelPath;
+    }
+
+    private ExtractedPackage extractDriverZip(File zipFile, File stageDir, String fallbackName) throws Exception {
+        ExtractedPackage out = new ExtractedPackage();
+        String metaName = null;
+        String metaLib = null;
+        String metaVer = null;
+        String metaDesc = null;
+        int metaMinApi = 0;
+        List<String> extractedSos = new ArrayList<>();
+        String stageCanon = stageDir.getCanonicalPath() + File.separator;
+
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile))) {
+            ZipEntry e;
+            byte[] buf = new byte[32768];
+            while ((e = zis.getNextEntry()) != null) {
+                if (e.isDirectory()) continue;
+                String rawName = e.getName().replace('\\', '/');
+                while (rawName.startsWith("/")) rawName = rawName.substring(1);
+                if (rawName.isEmpty() || rawName.contains("..")) continue;
+                String base = rawName.contains("/") ? rawName.substring(rawName.lastIndexOf('/') + 1) : rawName;
+                String low = rawName.toLowerCase(Locale.ROOT);
+                String lowBase = base.toLowerCase(Locale.ROOT);
+
+                boolean isMeta = lowBase.equals("meta.json");
+                boolean isSo = lowBase.endsWith(".so");
+                boolean isNoticeOrLicense = lowBase.equals("notice")
+                        || lowBase.startsWith("license")
+                        || low.startsWith("licenses/")
+                        || low.contains("/licenses/");
+
+                if (!isMeta && !isSo && !isNoticeOrLicense) continue;
+
+                File outFile = new File(stageDir, rawName);
+                String outCanon = outFile.getCanonicalPath();
+                if (!outCanon.startsWith(stageCanon)) continue;
+                File parent = outFile.getParentFile();
+                if (parent != null) parent.mkdirs();
+
+                ByteArrayOutputStream metaBuf = isMeta ? new ByteArrayOutputStream() : null;
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    int n;
+                    long entryBytes = 0;
+                    while ((n = zis.read(buf)) > 0) {
+                        entryBytes += n;
+                        if (entryBytes > MAX_IMPORT_BYTES) {
+                            out.error = ctx.getString(R.string.drv_err_too_large);
+                            return out;
+                        }
+                        fos.write(buf, 0, n);
+                        if (metaBuf != null && metaBuf.size() < 65536) metaBuf.write(buf, 0, n);
+                    }
+                }
+                outFile.setReadable(true, false);
+
+                if (isMeta && metaBuf != null) {
+                    try {
+                        JSONObject j = new JSONObject(new String(metaBuf.toByteArray(), StandardCharsets.UTF_8));
+                        if (j.has("name")) metaName = j.optString("name", "").trim();
+                        if (j.has("libraryName")) metaLib = j.optString("libraryName", "").trim();
+                        if (j.has("driverVersion")) metaVer = j.optString("driverVersion", "").trim();
+                        if (j.has("description")) metaDesc = j.optString("description", "").trim();
+                        if (j.has("minApi")) metaMinApi = j.optInt("minApi", 0);
+                    } catch (Exception ignored) { }
+                } else if (isSo) {
+                    extractedSos.add(rawName);
+                }
+            }
+        }
+
+        if (metaMinApi > 0 && Build.VERSION.SDK_INT < metaMinApi) {
+            out.error = ctx.getString(R.string.drv_err_min_api, metaMinApi, Build.VERSION.SDK_INT);
+            return out;
+        }
+        if (extractedSos.isEmpty()) {
+            out.error = ctx.getString(R.string.drv_err_no_so);
+            return out;
+        }
+        String targetRel = pickTargetSo(extractedSos, metaLib);
+        if (targetRel == null) {
+            out.error = ctx.getString(R.string.drv_err_missing_lib, metaLib != null ? metaLib : "*.so");
+            return out;
+        }
+        File targetFile = new File(stageDir, targetRel);
+        String elfErr = validateElfFile(targetFile);
+        if (elfErr != null) {
+            out.error = elfErr;
+            return out;
+        }
+
+        out.ok = true;
+        out.targetRelPath = targetRel;
+        out.driverName = (metaName != null && !metaName.isEmpty()) ? metaName : stripExt(fallbackName);
+        out.driverVersion = metaVer;
+        out.description = (metaDesc != null && !metaDesc.isEmpty()) ? metaDesc : metaVer;
+        out.version = extractVersionFromName(out.driverName);
+        return out;
+    }
+
+    /** Validates ELF64 LE AArch64 header AND PT_LOAD p_align >= kernel page size (4 KiB / 16 KiB). */
+    private String validateElfFile(File f) {
+        long pageSize = 4096L;
+        try {
+            long ps = Os.sysconf(OsConstants._SC_PAGESIZE);
+            if (ps > 0) pageSize = ps;
+        } catch (Throwable ignored) { }
+
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            byte[] eh = new byte[64];
+            if (raf.read(eh) < 64) return ctx.getString(R.string.drv_err_not_arm64);
+            if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
+                return ctx.getString(R.string.drv_err_not_arm64);
+            }
+            if (eh[4] != 2 || eh[5] != 1) return ctx.getString(R.string.drv_err_not_arm64);
+            int machine = u16(eh, 18);
+            if (machine != 183) return ctx.getString(R.string.drv_err_not_arm64);
+
+            long phoff = u64(eh, 32);
+            int phentsize = u16(eh, 54);
+            int phnum = u16(eh, 56);
+            if (phentsize < 56 || phnum <= 0 || phnum > 1024) {
+                return ctx.getString(R.string.drv_err_not_arm64);
+            }
+            byte[] ph = new byte[56];
+            long minAlign = Long.MAX_VALUE;
+            boolean hasLoad = false;
+            for (int i = 0; i < phnum; i++) {
+                raf.seek(phoff + (long) i * phentsize);
+                if (raf.read(ph) < 56) break;
+                int pType = (int) u32(ph, 0);
+                if (pType == 1) {
+                    hasLoad = true;
+                    long pAlign = u64(ph, 48);
+                    if (pAlign < minAlign) minAlign = pAlign;
+                }
+            }
+            if (!hasLoad) return ctx.getString(R.string.drv_err_not_arm64);
+            if (minAlign < pageSize) {
+                return ctx.getString(R.string.drv_err_page_size,
+                        (int) Math.max(1L, minAlign / 1024L), (int) (pageSize / 1024L));
+            }
+            return null;
+        } catch (Exception e) {
+            return ctx.getString(R.string.drv_err_not_arm64);
+        }
+    }
+
+    private static int u16(byte[] b, int o) {
+        return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8);
+    }
+
+    private static long u32(byte[] b, int o) {
+        return (b[o] & 0xffL) | ((b[o + 1] & 0xffL) << 8)
+                | ((b[o + 2] & 0xffL) << 16) | ((b[o + 3] & 0xffL) << 24);
+    }
+
+    private static long u64(byte[] b, int o) {
+        return u32(b, o) | (u32(b, o + 4) << 32);
+    }
+
+    private static HttpURLConnection openFollowingRedirects(String urlStr, int timeoutMs) throws Exception {
+        String cur = urlStr;
+        for (int hops = 0; hops < 6; hops++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(cur).openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent", "CabinFactoryAndroid/0.1.4");
+            c.setRequestProperty("Accept", "application/vnd.github+json, application/octet-stream, */*");
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.isEmpty()) throw new java.io.IOException("empty redirect");
+                cur = new URL(new URL(cur), loc).toString();
+                continue;
+            }
+            if (code < 200 || code >= 300) {
+                c.disconnect();
+                throw new java.io.IOException("HTTP " + code);
+            }
+            return c;
+        }
+        throw new java.io.IOException("too many redirects");
+    }
+
+    private static String httpGetText(String urlStr, int timeoutMs) throws Exception {
+        HttpURLConnection c = openFollowingRedirects(urlStr, timeoutMs);
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0 && baos.size() < 512 * 1024) baos.write(buf, 0, n);
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private String httpDownloadFile(String urlStr, File dst, String displayName, ProgressCallback cb) throws Exception {
+        HttpURLConnection c = openFollowingRedirects(urlStr, 25000);
+        try (InputStream in = c.getInputStream();
+             FileOutputStream out = new FileOutputStream(dst)) {
+            long total = c.getContentLengthLong();
+            long done = 0;
+            int lastPct = -1;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                done += n;
+                if (done > MAX_IMPORT_BYTES) {
+                    throw new java.io.IOException(ctx.getString(R.string.drv_err_too_large));
+                }
+                md.update(buf, 0, n);
+                out.write(buf, 0, n);
+                if (cb != null && total > 0) {
+                    int pct = (int) Math.min(94L, (done * 94L) / total);
+                    if (pct != lastPct) {
+                        lastPct = pct;
+                        cb.onProgress(ctx.getString(R.string.drv_downloading_progress, displayName, pct), pct);
+                    }
+                }
+            }
+            byte[] dig = md.digest();
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : dig) hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+            return hex.toString();
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static String parseSha256Token(String text) {
+        if (text == null) return null;
+        String[] toks = text.trim().split("\\s+");
+        for (String t : toks) {
+            if (t.length() == 64 && t.matches("[0-9a-fA-F]{64}")) return t.toLowerCase(Locale.ROOT);
+        }
+        return null;
+    }
+
+    private static String extractVersionFromName(String s) {
+        if (s == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("v\\d+(?:\\.\\d+)+").matcher(s);
+        return m.find() ? m.group() : "";
+    }
+
+    private static String sanitizeDirToken(String s) {
+        if (s == null) return "latest";
+        String clean = s.replaceAll("[^A-Za-z0-9._\\-]", "").trim();
+        return clean.isEmpty() ? "latest" : clean;
     }
 
     private static String pickTargetSo(List<String> extractedSos, String metaLib) {
@@ -275,20 +691,6 @@ final class CustomDriverManager {
             if (base.startsWith("vulkan.") || base.startsWith("libvulkan")) return s;
         }
         return extractedSos.get(0);
-    }
-
-    private static boolean isElf64Aarch64(File f) {
-        byte[] hdr = new byte[20];
-        try (FileInputStream fis = new FileInputStream(f)) {
-            if (fis.read(hdr) < 20) return false;
-        } catch (Exception e) {
-            return false;
-        }
-        if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') return false;
-        if (hdr[4] != 2) return false; // ELFCLASS64
-        if (hdr[5] != 1) return false; // ELFDATA2LSB
-        int machine = (hdr[18] & 0xff) | ((hdr[19] & 0xff) << 8);
-        return machine == 183; // EM_AARCH64
     }
 
     private static String queryDisplayName(ContentResolver cr, Uri uri) {

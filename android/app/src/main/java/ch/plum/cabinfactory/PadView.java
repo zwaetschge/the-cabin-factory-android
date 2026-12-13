@@ -7,12 +7,16 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.util.SparseArray;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.util.Locale;
+
 /**
  * On-screen gamepad overlay driving XInput pad 0 + mouse look/tap (CabinActivity.native*).
- * Automatically starts hidden when a hardware gamepad is already connected.
+ * Automatically starts hidden when a real hardware gamepad is connected and auto-hides
+ * on physical controller input while always passing menu taps and drag-look through.
  */
 public class PadView extends View {
     static final int A = 0x1000, B = 0x2000, X = 0x4000, Y = 0x8000, LB = 0x100, RB = 0x200,
@@ -42,15 +46,31 @@ public class PadView extends View {
     private boolean rsMoved;
     private int held;
 
-    private static boolean hasHardwareGamepad() {
-        for (int id : InputDevice.getDeviceIds()) {
-            InputDevice d = InputDevice.getDevice(id);
-            if (d == null) continue;
-            int src = d.getSources();
-            if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                    || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
-                return true;
+    static boolean isRealGamepadDevice(InputDevice d) {
+        if (d == null || d.isVirtual()) return false;
+        int src = d.getSources();
+        boolean hasSrc = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+        if (!hasSrc) return false;
+        String name = d.getName();
+        if (name != null) {
+            String low = name.toLowerCase(Locale.ROOT);
+            if (low.contains("fingerprint") || low.contains("fpc") || low.contains("goodix")
+                    || low.contains("uinput-") || low.contains("gf_input") || low.contains("silead")
+                    || low.contains("touchscreen") || low.contains("sensor")) {
+                return false;
             }
+        }
+        boolean[] keys = d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
+        boolean hasButtons = keys != null && keys.length >= 2 && keys[0] && keys[1];
+        boolean hasAxes = d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null
+                && d.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null;
+        return hasButtons && hasAxes;
+    }
+
+    static boolean hasHardwareGamepad() {
+        for (int id : InputDevice.getDeviceIds()) {
+            if (isRealGamepadDevice(InputDevice.getDevice(id))) return true;
         }
         return false;
     }
@@ -63,6 +83,20 @@ public class PadView extends View {
         stroke.setColor(Color.argb(170, 255, 255, 255));
         text.setColor(Color.argb(220, 255, 255, 255));
         text.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** Auto-hide on-screen controls when real physical controller input arrives. */
+    void onHardwareGamepadInput() {
+        if (shown) {
+            shown = false;
+            release();
+            invalidate();
+        }
+    }
+
+    /** True while the on-screen LT button is held (used by Gyro "While Aiming" mode). */
+    boolean isLeftTriggerHeld() {
+        return (held & LT) != 0;
     }
 
     @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
@@ -91,7 +125,7 @@ public class PadView extends View {
         fill.setColor(Color.argb(90, 0, 0, 0));
         cv.drawRoundRect(toggle, 12, 12, fill);
         cv.drawRoundRect(toggle, 12, 12, stroke);
-        cv.drawText(shown ? "Pad ✕" : "Pad", toggle.centerX(), toggle.centerY() + text.getTextSize() / 3, text);
+        cv.drawText(shown ? "Pad \u2715" : "Pad", toggle.centerX(), toggle.centerY() + text.getTextSize() / 3, text);
         if (!shown) return;
         fill.setColor(Color.argb(60, 255, 255, 255));
         cv.drawCircle(stickCx, stickCy, stickR, fill);
@@ -125,7 +159,6 @@ public class PadView extends View {
         switch (a) {
         case MotionEvent.ACTION_DOWN: case MotionEvent.ACTION_POINTER_DOWN: {
             int h = hit(e.getX(idx), e.getY(idx));
-            if (h == Integer.MIN_VALUE) return a != MotionEvent.ACTION_DOWN || owner.size() > 0;
             if (h == -3) { shown = !shown; release(); invalidate(); return true; }
             owner.put(id, h);
             if (h == -2) { rsX0 = lookX = e.getX(idx); rsY0 = lookY = e.getY(idx); rsT0 = e.getEventTime(); rsMoved = false; }
